@@ -430,7 +430,7 @@ def fetch_country_table(country_name: str) -> pd.DataFrame:
 
 
 # --- Cached Ticker Profile Resolver (Names, Country, Currency) ---
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=3600)
 def fetch_ticker_profiles(tickers: list[str]) -> dict[str, dict]:
     profiles = {}
     for t in tickers:
@@ -440,13 +440,29 @@ def fetch_ticker_profiles(tickers: list[str]) -> dict[str, dict]:
             country = info.get("country") or "Unknown"
             currency = info.get("currency") or "USD"
             fin_currency = info.get("financialCurrency") or currency
+            live_price = info.get("currentPrice") or info.get("regularMarketPrice")
+            high_52w = info.get("fiftyTwoWeekHigh")
+            low_52w = info.get("fiftyTwoWeekLow")
+            market_cap = info.get("marketCap")
+            pe_ratio = info.get("trailingPE")
+            div_yield = info.get("dividendYield")
+            volume = info.get("regularMarketVolume") or info.get("volume")
         except Exception:
             name, country, currency, fin_currency = t, "Unknown", "USD", "USD"
+            live_price = high_52w = low_52w = market_cap = pe_ratio = div_yield = volume = None
+
         profiles[t] = {
             "name": name,
             "country": country,
             "currency": currency,
             "fin_currency": fin_currency,
+            "live_price": live_price,
+            "high_52w": high_52w,
+            "low_52w": low_52w,
+            "market_cap": market_cap,
+            "pe_ratio": pe_ratio,
+            "div_yield": div_yield,
+            "volume": volume,
         }
     return profiles
 
@@ -858,48 +874,122 @@ with tab_prices:
         profiles = fetch_ticker_profiles(selected_tickers)
         df_close = fetch_close_prices(selected_tickers, period)
 
+        # Detect mix of 2+ countries or currencies -> force USD for actual comparison
+        countries = {profiles[t]["country"] for t in selected_tickers if profiles[t]["country"] != "Unknown"}
+        currencies = {profiles[t]["currency"] for t in selected_tickers}
+        use_usd = len(countries) >= 2 or len(currencies) >= 2
+        display_curr_label = "USD" if use_usd else next(iter(currencies), "USD")
+
+        if use_usd:
+            st.info("Mixed countries detected — prices, 52-week ranges, and market caps are automatically converted to **USD** for direct comparison.")
+
         if df_close.empty:
             st.warning("No price data returned for the selected tickers.")
         else:
+            # Apply FX conversion to historical closing prices if mixed countries
+            converted_close = df_close.copy()
+            fx_rates = {}
+            for ticker in selected_tickers:
+                curr = profiles[ticker]["currency"]
+                rate = fetch_fx_rate(curr, "USD") if use_usd else 1.0
+                fx_rates[ticker] = rate
+                if ticker in converted_close.columns:
+                    converted_close[ticker] = converted_close[ticker] * rate
+
+            # KPI Metric Cards
             for i in range(0, len(selected_tickers), 4):
                 batch = selected_tickers[i : i + 4]
                 cols = st.columns(len(batch))
                 for col, ticker in zip(cols, batch):
-                    if ticker in df_close.columns and len(df_close[ticker].dropna()) >= 2:
-                        series = df_close[ticker].dropna()
+                    if ticker in converted_close.columns and len(converted_close[ticker].dropna()) >= 2:
+                        series = converted_close[ticker].dropna()
                         latest, prev = series.iloc[-1], series.iloc[-2]
                         pct_chg = ((latest - prev) / prev) * 100
-                        curr = profiles.get(ticker, {}).get("currency", "USD")
+                        curr_lbl = "USD" if use_usd else profiles[ticker]["currency"]
                         label = format_display_name(ticker, profiles)
-                        col.metric(label=label, value=f"{curr} {latest:,.2f}", delta=f"{pct_chg:+.2f}%")
+                        col.metric(label=label, value=f"{curr_lbl} {latest:,.2f}", delta=f"{pct_chg:+.2f}%")
 
-            labeled_df = df_close.rename(columns={t: format_display_name(t, profiles) for t in df_close.columns})
+            labeled_df = converted_close.rename(
+                columns={t: format_display_name(t, profiles) for t in converted_close.columns}
+            )
 
             if chart_mode == "Normalized Return (%)":
                 plot_df = ((labeled_df / labeled_df.bfill().iloc[0]) - 1) * 100
                 y_label = "Return (%)"
             else:
                 plot_df = labeled_df
-                y_label = "Close Price (Local Currency)"
+                y_label = f"Close Price ({display_curr_label})"
 
             fig = px.line(
                 plot_df,
-                title=f"Cross-Country Daily Market Close - {chart_mode}",
+                title=f"Cross-Country Daily Market Close - {chart_mode} ({display_curr_label})"
+                if chart_mode != "Normalized Return (%)"
+                else f"Cross-Country Daily Market Close - {chart_mode}",
                 labels={"value": y_label, "Date": "Date", "variable": "Company"},
             )
             fig.update_layout(hovermode="x unified")
             st.plotly_chart(fig, width="stretch")
 
-            with st.expander("View & Download Raw Closing Prices"):
-                st.dataframe(labeled_df.sort_index(ascending=False), width="stretch")
+            with st.expander(f"View & Download Raw Closing Prices ({display_curr_label})"):
+                st.dataframe(labeled_df.round(2).sort_index(ascending=False), width="stretch")
                 st.download_button(
                     label="Download Prices as CSV",
-                    data=labeled_df.to_csv().encode("utf-8"),
-                    file_name=f"daily_close_{period}.csv",
+                    data=labeled_df.round(2).to_csv().encode("utf-8"),
+                    file_name=f"daily_close_{period}_{display_curr_label}.csv",
                     mime="text/csv",
                     on_click=log_event,
                     args=("DOWNLOAD_CSV", f"Tickers={','.join(selected_tickers)} | Window={period}"),
                 )
+
+            # --- Market Snapshot & Aspect Comparison ---
+            st.divider()
+            st.subheader(f"Market Metrics Comparison ({display_curr_label})")
+
+            snapshot_rows = []
+            for ticker in selected_tickers:
+                p = profiles[ticker]
+                rate = fx_rates.get(ticker, 1.0)
+                live_p = p["live_price"] * rate if p["live_price"] is not None else None
+                h52 = p["high_52w"] * rate if p["high_52w"] is not None else None
+                l52 = p["low_52w"] * rate if p["low_52w"] is not None else None
+                mcap_b = (p["market_cap"] * rate) / 1e9 if p["market_cap"] is not None else None
+                pct_from_high = ((live_p - h52) / h52) * 100 if (live_p and h52) else None
+                div_pct = p["div_yield"] * 100 if (p["div_yield"] is not None and p["div_yield"] < 1) else p["div_yield"]
+
+                snapshot_rows.append({
+                    "Company": format_display_name(ticker, profiles),
+                    "Country": p["country"],
+                    f"Live Price ({display_curr_label})": round(live_p, 2) if live_p is not None else None,
+                    f"52W High ({display_curr_label})": round(h52, 2) if h52 is not None else None,
+                    f"52W Low ({display_curr_label})": round(l52, 2) if l52 is not None else None,
+                    "% From 52W High": round(pct_from_high, 2) if pct_from_high is not None else None,
+                    f"Market Cap (B {display_curr_label})": round(mcap_b, 2) if mcap_b is not None else None,
+                    "P/E Ratio": round(p["pe_ratio"], 2) if p["pe_ratio"] is not None else None,
+                    "Dividend Yield (%)": round(div_pct, 2) if div_pct is not None else None,
+                    "Volume": int(p["volume"]) if p["volume"] is not None else None,
+                })
+
+            snap_df = pd.DataFrame(snapshot_rows)
+            st.dataframe(snap_df, width="stretch", hide_index=True)
+
+            # Visual Bar Comparison for any chosen aspect
+            numeric_cols = [c for c in snap_df.columns if c not in ("Company", "Country")]
+            chosen_aspect = st.selectbox("Compare Market Aspect Visually", numeric_cols, index=0)
+            if chosen_aspect:
+                aspect_df = snap_df[["Company", chosen_aspect]].dropna()
+                if not aspect_df.empty:
+                    fig_aspect = px.bar(
+                        aspect_df,
+                        x="Company",
+                        y=chosen_aspect,
+                        color="Company",
+                        title=f"Comparison: {chosen_aspect}",
+                        text_auto=True,
+                    )
+                    fig_aspect.update_layout(showlegend=False)
+                    st.plotly_chart(fig_aspect, width="stretch")
+                else:
+                    st.caption(f"No data available for {chosen_aspect} across the selected companies.")
 
 with tab_sec:
     if not selected_tickers:
