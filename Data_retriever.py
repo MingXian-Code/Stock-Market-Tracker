@@ -371,10 +371,11 @@ def text_to_pdf_bytes(title: str, text: str, monospace: bool = False) -> bytes:
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 13)
-    pdf.cell(0, 10, title, new_x="LMARGIN", new_y="NEXT")
+    safe_title = title.replace("—", "-").encode("latin-1", "replace").decode("latin-1")
+    pdf.multi_cell(0, 8, safe_title, new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)
     pdf.set_font("Courier" if monospace else "Helvetica", size=8 if monospace else 9)
-    safe_text = text.encode("latin-1", "replace").decode("latin-1")
+    safe_text = text.replace("—", "-").encode("latin-1", "replace").decode("latin-1")
     pdf.multi_cell(0, 4.5, safe_text)
     return bytes(pdf.output())
 
