@@ -1,4 +1,5 @@
 import logging
+import threading
 import warnings
 
 import pandas as pd
@@ -16,18 +17,26 @@ logging.getLogger("streamlit").setLevel(logging.ERROR)
 st.set_page_config(page_title="Stock & SEC Filing Tracker", layout="wide")
 
 
-# --- Helper: Log User Login to Google Sheets Webhook ---
-def log_user_login(name: str) -> None:
+# --- Helper: Non-Blocking Activity Logger ---
+def _send_webhook(url: str, payload: dict) -> None:
+    try:
+        requests.post(url, json=payload, timeout=15)
+    except Exception:
+        pass
+
+
+def log_event(action: str, details: str = "", name_override: str = "") -> None:
     try:
         webhook_url = st.secrets.get("LOG_WEBHOOK_URL", "")
     except Exception:
         webhook_url = ""
 
-    if webhook_url:
-        try:
-            requests.post(webhook_url, json={"name": name}, timeout=5)
-        except Exception:
-            pass  # Do not block dashboard access if logging fails
+    if not webhook_url:
+        return
+
+    user_name = name_override or st.session_state.get("user_name", "Unknown")
+    payload = {"name": user_name, "action": action, "details": details}
+    threading.Thread(target=_send_webhook, args=(webhook_url, payload), daemon=True).start()
 
 
 # --- Mandatory Name Gate (Runs Every New Session) ---
@@ -43,20 +52,21 @@ if "user_name" not in st.session_state or not st.session_state["user_name"]:
             cleaned_name = name_input.strip()
             if cleaned_name:
                 st.session_state["user_name"] = cleaned_name
-                log_user_login(cleaned_name)
+                log_event("LOGIN", "Entered dashboard", name_override=cleaned_name)
                 st.rerun()
             else:
                 st.error("Please enter a valid name to access the dashboard.")
 
     st.stop()
 
-# --- Main App (Only Loads After Name Is Provided) ---
+# --- Main App ---
 st.title("Stock Market & SEC Filing Tracker")
 
 # --- Sidebar Controls ---
 with st.sidebar:
     st.markdown(f"**Signed in as:** {st.session_state.get('user_name', 'Guest')}")
     if st.button("Switch User"):
+        log_event("SWITCH_USER", "Signed out of session")
         st.session_state["user_name"] = ""
         st.rerun()
 
@@ -82,6 +92,17 @@ with st.sidebar:
         placeholder="you@example.com",
         help="SEC fair-access policy requires a contact email; no API key is needed.",
     )
+
+# --- Track Sidebar Setting Changes (Logs Only on Actual Change) ---
+current_settings = (tuple(selected_tickers), period, chart_mode)
+if "last_settings" not in st.session_state:
+    st.session_state["last_settings"] = current_settings
+elif st.session_state["last_settings"] != current_settings:
+    log_event(
+        "CHANGE_SETTINGS",
+        f"Tickers={','.join(selected_tickers)} | Window={period} | Mode={chart_mode}",
+    )
+    st.session_state["last_settings"] = current_settings
 
 if not selected_tickers:
     st.warning("Select at least one ticker in the sidebar to begin.")
@@ -185,6 +206,8 @@ with tab_prices:
             data=df_close.to_csv().encode("utf-8"),
             file_name=f"daily_close_{period}.csv",
             mime="text/csv",
+            on_click=log_event,
+            args=("DOWNLOAD_CSV", f"Tickers={','.join(selected_tickers)} | Window={period}"),
         )
 
 with tab_sec:
@@ -212,6 +235,7 @@ with tab_sec:
         target_form = c2.selectbox("Form Type", ["10-K", "10-Q"])
 
         if st.button(f"Generate PDF for Latest {target_ticker} {target_form}"):
+            log_event("GENERATE_PDF", f"{target_ticker} {target_form}")
             with st.spinner(f"Fetching {target_ticker} {target_form} and building PDF..."):
                 pdf_bytes, fname, preview_text = fetch_filing_pdf(target_ticker, target_form, sec_email)
 
@@ -221,6 +245,8 @@ with tab_sec:
                     data=pdf_bytes,
                     file_name=fname,
                     mime="application/pdf",
+                    on_click=log_event,
+                    args=("DOWNLOAD_PDF", fname),
                 )
                 st.text_area("Filing Preview (First 15,000 characters)", preview_text[:15000], height=400)
             else:
