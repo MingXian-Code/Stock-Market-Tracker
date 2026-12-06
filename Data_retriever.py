@@ -3,6 +3,7 @@ import warnings
 
 import pandas as pd
 import plotly.express as px
+import requests
 import streamlit as st
 import yfinance as yf
 from edgar import Company, set_identity
@@ -13,6 +14,21 @@ warnings.filterwarnings("ignore")
 logging.getLogger("streamlit").setLevel(logging.ERROR)
 
 st.set_page_config(page_title="Stock & SEC Filing Tracker", layout="wide")
+
+
+# --- Helper: Log User Login to Google Sheets Webhook ---
+def log_user_login(name: str) -> None:
+    try:
+        webhook_url = st.secrets.get("LOG_WEBHOOK_URL", "")
+    except Exception:
+        webhook_url = ""
+
+    if webhook_url:
+        try:
+            requests.post(webhook_url, json={"name": name}, timeout=5)
+        except Exception:
+            pass  # Do not block dashboard access if logging fails
+
 
 # --- Mandatory Name Gate (Runs Every New Session) ---
 if "user_name" not in st.session_state or not st.session_state["user_name"]:
@@ -27,6 +43,7 @@ if "user_name" not in st.session_state or not st.session_state["user_name"]:
             cleaned_name = name_input.strip()
             if cleaned_name:
                 st.session_state["user_name"] = cleaned_name
+                log_user_login(cleaned_name)
                 st.rerun()
             else:
                 st.error("Please enter a valid name to access the dashboard.")
@@ -38,7 +55,7 @@ st.title("Stock Market & SEC Filing Tracker")
 
 # --- Sidebar Controls ---
 with st.sidebar:
-    st.markdown(f"**Signed in as:** {st.session_state['user_name']}")
+    st.markdown(f"**Signed in as:** {st.session_state.get('user_name', 'Guest')}")
     if st.button("Switch User"):
         st.session_state["user_name"] = ""
         st.rerun()
