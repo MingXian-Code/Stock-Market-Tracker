@@ -370,6 +370,7 @@ if "user_name" not in st.session_state or not st.session_state["user_name"]:
                     st.session_state["watchlist"] = list(saved.get("watchlist", []))
                     st.session_state["sb_period"] = saved.get("period", "1mo")
                     st.session_state["sb_chart_mode"] = saved.get("chart_mode", "Normalized Return (%)")
+                    st.session_state["sb_base_currency"] = saved.get("base_currency", "USD")
                 log_event("LOGIN", "Entered dashboard", name_override=cleaned_name)
                 st.rerun()
             else:
@@ -429,7 +430,7 @@ def fetch_country_table(country_name: str) -> pd.DataFrame:
     ])
 
 
-# --- Cached Ticker Profile Resolver (Names, Country, Currency) ---
+# --- Cached Ticker Profile & Market Metrics Resolver ---
 @st.cache_data(ttl=3600)
 def fetch_ticker_profiles(tickers: list[str]) -> dict[str, dict]:
     profiles = {}
@@ -573,6 +574,7 @@ for key, default_val in [
     ("watchlist", []),
     ("sb_period", "1mo"),
     ("sb_chart_mode", "Normalized Return (%)"),
+    ("sb_base_currency", "USD"),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default_val
@@ -584,7 +586,15 @@ with st.sidebar:
 
     if st.button("Switch User"):
         log_event("SWITCH_USER", "Signed out of session")
-        for k in ["user_name", "retrieved_filing", "last_settings", "watchlist", "sb_period", "sb_chart_mode"]:
+        for k in [
+            "user_name",
+            "retrieved_filing",
+            "last_settings",
+            "watchlist",
+            "sb_period",
+            "sb_chart_mode",
+            "sb_base_currency",
+        ]:
             st.session_state.pop(k, None)
         st.rerun()
 
@@ -593,12 +603,27 @@ with st.sidebar:
             "watchlist": st.session_state["watchlist"],
             "period": st.session_state["sb_period"],
             "chart_mode": st.session_state["sb_chart_mode"],
+            "base_currency": st.session_state["sb_base_currency"],
         }
         if save_user_settings(current_user, current_cfg):
-            log_event("SAVE_SETTINGS", f"Tickers={','.join(current_cfg['watchlist'])}")
-            st.toast("Settings saved!")
+            log_event(
+                "SAVE_SETTINGS",
+                f"Tickers={','.join(current_cfg['watchlist'])} | Curr={current_cfg['base_currency']}",
+            )
+            st.toast("Current view saved!")
         else:
             st.error("Could not save settings. Check LOG_WEBHOOK_URL in Secrets.")
+
+    with st.popover(f"Currency: {st.session_state['sb_base_currency']}"):
+        st.selectbox(
+            "Default Comparison Currency",
+            SUPPORTED_CURRENCIES,
+            key="sb_base_currency",
+            help="Used automatically in Tab 2 when comparing stocks from 2+ countries, and as the default in Tab 4.",
+        )
+        if st.session_state["sb_base_currency"] != "USD" and st.button("Reset to USD"):
+            st.session_state["sb_base_currency"] = "USD"
+            st.rerun()
 
     st.divider()
     st.header("Active Watchlist")
@@ -622,13 +647,13 @@ with st.sidebar:
 selected_tickers = st.session_state["watchlist"]
 
 # --- Track Setting Changes ---
-current_settings = (tuple(selected_tickers), period, chart_mode)
+current_settings = (tuple(selected_tickers), period, chart_mode, st.session_state["sb_base_currency"])
 if "last_settings" not in st.session_state:
     st.session_state["last_settings"] = current_settings
 elif st.session_state["last_settings"] != current_settings:
     log_event(
         "CHANGE_SETTINGS",
-        f"Tickers={','.join(selected_tickers)} | Window={period} | Mode={chart_mode}",
+        f"Tickers={','.join(selected_tickers)} | Window={period} | Mode={chart_mode} | Curr={st.session_state['sb_base_currency']}",
     )
     st.session_state["last_settings"] = current_settings
 
@@ -874,29 +899,30 @@ with tab_prices:
         profiles = fetch_ticker_profiles(selected_tickers)
         df_close = fetch_close_prices(selected_tickers, period)
 
-        # Detect mix of 2+ countries or currencies -> force USD for actual comparison
+        # Detect mix of 2+ countries or currencies -> convert to chosen default currency (USD by default)
+        target_curr = st.session_state["sb_base_currency"]
         countries = {profiles[t]["country"] for t in selected_tickers if profiles[t]["country"] != "Unknown"}
         currencies = {profiles[t]["currency"] for t in selected_tickers}
-        use_usd = len(countries) >= 2 or len(currencies) >= 2
-        display_curr_label = "USD" if use_usd else next(iter(currencies), "USD")
+        use_base_curr = len(countries) >= 2 or len(currencies) >= 2
+        display_curr_label = target_curr if use_base_curr else next(iter(currencies), target_curr)
 
-        if use_usd:
-            st.info("Mixed countries detected — prices, 52-week ranges, and market caps are automatically converted to **USD** for direct comparison.")
+        if use_base_curr:
+            st.info(
+                f"Mixed countries detected — prices, 52-week ranges, and market caps are automatically converted to **{target_curr}** for direct comparison."
+            )
 
         if df_close.empty:
             st.warning("No price data returned for the selected tickers.")
         else:
-            # Apply FX conversion to historical closing prices if mixed countries
             converted_close = df_close.copy()
             fx_rates = {}
             for ticker in selected_tickers:
                 curr = profiles[ticker]["currency"]
-                rate = fetch_fx_rate(curr, "USD") if use_usd else 1.0
+                rate = fetch_fx_rate(curr, target_curr) if use_base_curr else 1.0
                 fx_rates[ticker] = rate
                 if ticker in converted_close.columns:
                     converted_close[ticker] = converted_close[ticker] * rate
 
-            # KPI Metric Cards
             for i in range(0, len(selected_tickers), 4):
                 batch = selected_tickers[i : i + 4]
                 cols = st.columns(len(batch))
@@ -905,7 +931,7 @@ with tab_prices:
                         series = converted_close[ticker].dropna()
                         latest, prev = series.iloc[-1], series.iloc[-2]
                         pct_chg = ((latest - prev) / prev) * 100
-                        curr_lbl = "USD" if use_usd else profiles[ticker]["currency"]
+                        curr_lbl = target_curr if use_base_curr else profiles[ticker]["currency"]
                         label = format_display_name(ticker, profiles)
                         col.metric(label=label, value=f"{curr_lbl} {latest:,.2f}", delta=f"{pct_chg:+.2f}%")
 
@@ -954,7 +980,11 @@ with tab_prices:
                 l52 = p["low_52w"] * rate if p["low_52w"] is not None else None
                 mcap_b = (p["market_cap"] * rate) / 1e9 if p["market_cap"] is not None else None
                 pct_from_high = ((live_p - h52) / h52) * 100 if (live_p and h52) else None
-                div_pct = p["div_yield"] * 100 if (p["div_yield"] is not None and p["div_yield"] < 1) else p["div_yield"]
+                div_pct = (
+                    p["div_yield"] * 100
+                    if (p["div_yield"] is not None and p["div_yield"] < 1)
+                    else p["div_yield"]
+                )
 
                 snapshot_rows.append({
                     "Company": format_display_name(ticker, profiles),
@@ -972,7 +1002,6 @@ with tab_prices:
             snap_df = pd.DataFrame(snapshot_rows)
             st.dataframe(snap_df, width="stretch", hide_index=True)
 
-            # Visual Bar Comparison for any chosen aspect
             numeric_cols = [c for c in snap_df.columns if c not in ("Company", "Country")]
             chosen_aspect = st.selectbox("Compare Market Aspect Visually", numeric_cols, index=0)
             if chosen_aspect:
@@ -1105,10 +1134,11 @@ with tab_perf:
 
         if selected_metric and selected_freq:
             is_ratio = "(%)" in selected_metric
+            default_curr_idx = SUPPORTED_CURRENCIES.index(st.session_state["sb_base_currency"])
             base_curr = p3.selectbox(
                 "Convert Currency To",
                 SUPPORTED_CURRENCIES,
-                index=0,
+                index=default_curr_idx,
                 disabled=is_ratio,
                 help="Automatically converts overseas financials using live Yahoo Finance FX rates.",
             )
