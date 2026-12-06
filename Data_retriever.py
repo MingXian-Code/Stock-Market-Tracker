@@ -79,7 +79,14 @@ EXCHANGE_FILING_MAP = {
 }
 
 
-# --- Helper: Non-Blocking Activity Logger ---
+# --- Helpers: Webhook, Presets & SEC Identity ---
+def get_webhook_url() -> str:
+    try:
+        return st.secrets.get("LOG_WEBHOOK_URL", "").strip()
+    except Exception:
+        return ""
+
+
 def _send_webhook(url: str, payload: dict) -> None:
     try:
         requests.post(url, json=payload, timeout=15)
@@ -88,17 +95,60 @@ def _send_webhook(url: str, payload: dict) -> None:
 
 
 def log_event(action: str, details: str = "", name_override: str = "") -> None:
-    try:
-        webhook_url = st.secrets.get("LOG_WEBHOOK_URL", "")
-    except Exception:
-        webhook_url = ""
-
+    webhook_url = get_webhook_url()
     if not webhook_url:
         return
-
     user_name = name_override or st.session_state.get("user_name", "Unknown")
     payload = {"name": user_name, "action": action, "details": details}
     threading.Thread(target=_send_webhook, args=(webhook_url, payload), daemon=True).start()
+
+
+def fetch_user_presets(user_name: str) -> dict:
+    webhook_url = get_webhook_url()
+    if not webhook_url or not user_name:
+        return {}
+    try:
+        resp = requests.get(webhook_url, params={"user": user_name}, timeout=15)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_user_preset(user_name: str, preset_name: str, settings: dict) -> bool:
+    webhook_url = get_webhook_url()
+    if not webhook_url:
+        return False
+    try:
+        payload = {
+            "type": "SAVE_PRESET",
+            "name": user_name,
+            "preset_name": preset_name,
+            "settings": settings,
+        }
+        resp = requests.post(webhook_url, json=payload, timeout=15)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def delete_user_preset(user_name: str, preset_name: str) -> bool:
+    webhook_url = get_webhook_url()
+    if not webhook_url:
+        return False
+    try:
+        payload = {
+            "type": "DELETE_PRESET",
+            "name": user_name,
+            "preset_name": preset_name,
+        }
+        resp = requests.post(webhook_url, json=payload, timeout=15)
+        return resp.status_code == 200
+    except Exception:
+        return False
 
 
 def get_sec_identity() -> str:
@@ -123,7 +173,7 @@ def get_exchange_meta(ticker: str) -> dict | None:
             "portal": "Yahoo Finance Financials",
             "url": f"https://finance.yahoo.com/quote/{ticker}/financials/",
         }
-    return None  # U.S. ticker (SEC EDGAR)
+    return None
 
 
 # --- Mandatory Name Gate (Runs Every New Session) ---
@@ -139,6 +189,7 @@ if "user_name" not in st.session_state or not st.session_state["user_name"]:
             cleaned_name = name_input.strip()
             if cleaned_name:
                 st.session_state["user_name"] = cleaned_name
+                st.session_state["user_presets"] = fetch_user_presets(cleaned_name)
                 log_event("LOGIN", "Entered dashboard", name_override=cleaned_name)
                 st.rerun()
             else:
@@ -194,33 +245,98 @@ def format_display_name(ticker: str, profiles: dict[str, dict]) -> str:
     return f"{ticker} — {name}" if name and name != ticker else ticker
 
 
-# --- Main App ---
+# --- Initialize Session State for Sidebar Controls ---
 st.title("Global Stock & Filing Tracker")
 nasdaq_map = fetch_nasdaq_tickers()
 
+if "user_presets" not in st.session_state:
+    st.session_state["user_presets"] = fetch_user_presets(st.session_state["user_name"])
+
+for key, default_val in [
+    ("sb_nasdaq", []),
+    ("sb_custom", ""),
+    ("sb_period", "1mo"),
+    ("sb_chart_mode", "Raw Price"),
+]:
+    if key not in st.session_state:
+        st.session_state[key] = default_val
+
 # --- Sidebar Controls ---
 with st.sidebar:
-    st.markdown(f"**Signed in as:** {st.session_state.get('user_name', 'Guest')}")
+    current_user = st.session_state.get("user_name", "Guest")
+    st.markdown(f"**Signed in as:** {current_user}")
     if st.button("Switch User"):
         log_event("SWITCH_USER", "Signed out of session")
-        st.session_state["user_name"] = ""
-        st.session_state.pop("retrieved_filing", None)
+        for k in ["user_name", "user_presets", "retrieved_filing", "last_settings"]:
+            st.session_state.pop(k, None)
         st.rerun()
+
+    st.divider()
+
+    # --- Saved Settings (Presets) Manager ---
+    st.header("Saved Settings")
+    presets = st.session_state.get("user_presets", {})
+
+    if presets:
+        chosen_preset = st.selectbox("Your Saved Presets", list(presets.keys()))
+        col_apply, col_del = st.columns(2)
+
+        if col_apply.button("Apply", width="stretch", type="primary"):
+            cfg = presets[chosen_preset]
+            valid_nasdaq = [lbl for lbl in cfg.get("nasdaq", []) if lbl in nasdaq_map]
+            st.session_state["sb_nasdaq"] = valid_nasdaq
+            st.session_state["sb_custom"] = cfg.get("custom", "")
+            st.session_state["sb_period"] = cfg.get("period", "1mo")
+            st.session_state["sb_chart_mode"] = cfg.get("chart_mode", "Raw Price")
+            log_event("APPLY_PRESET", chosen_preset)
+            st.rerun()
+
+        if col_del.button("Delete", width="stretch"):
+            if delete_user_preset(current_user, chosen_preset):
+                st.session_state["user_presets"].pop(chosen_preset, None)
+                log_event("DELETE_PRESET", chosen_preset)
+                st.toast(f"Deleted preset '{chosen_preset}'")
+                st.rerun()
+            else:
+                st.error("Failed to delete preset.")
+    else:
+        st.caption("No saved presets yet. Configure your stocks below and save them.")
+
+    with st.expander("Save Current Settings"):
+        new_preset_name = st.text_input("Preset Name", placeholder="e.g. Tech + Bursa").strip()
+        if st.button("Save Preset", width="stretch"):
+            if not new_preset_name:
+                st.warning("Enter a preset name first.")
+            else:
+                current_cfg = {
+                    "nasdaq": st.session_state["sb_nasdaq"],
+                    "custom": st.session_state["sb_custom"],
+                    "period": st.session_state["sb_period"],
+                    "chart_mode": st.session_state["sb_chart_mode"],
+                }
+                if save_user_preset(current_user, new_preset_name, current_cfg):
+                    st.session_state["user_presets"][new_preset_name] = current_cfg
+                    log_event("SAVE_PRESET", new_preset_name)
+                    st.success(f"Saved '{new_preset_name}'!")
+                    st.rerun()
+                else:
+                    st.error("Could not save preset. Check LOG_WEBHOOK_URL in Secrets.")
 
     st.divider()
     st.header("Settings")
     selected_labels = st.multiselect(
         "Search & Select Nasdaq Stocks",
         options=list(nasdaq_map.keys()),
-        default=[],
+        key="sb_nasdaq",
         placeholder="Type ticker or company name (e.g. NVDA, Apple)...",
     )
     selected_tickers = [nasdaq_map[label] for label in selected_labels]
 
     custom_input = st.text_input(
         "Add Non-Nasdaq / Overseas Tickers (comma-separated)",
+        key="sb_custom",
         placeholder="e.g. XOM, 1023.KL, 2330.TW, 0700.HK",
-        help="Use Yahoo Finance suffixes for overseas exchanges: .KL (Malaysia), .TW (Taiwan), .HK (Hong Kong), .SI (Singapore), .T (Japan), .L (UK).",
+        help="Use Yahoo Finance suffixes: .KL (Malaysia), .TW (Taiwan), .HK (Hong Kong), .SI (Singapore), .T (Japan), .L (UK).",
     )
     if custom_input:
         for raw_t in custom_input.split(","):
@@ -228,8 +344,8 @@ with st.sidebar:
             if t and t not in selected_tickers:
                 selected_tickers.append(t)
 
-    period = st.selectbox("Price History Window", ["1mo", "3mo", "6mo", "ytd", "1y", "2y"], index=0)
-    chart_mode = st.radio("Chart View", ["Raw Price", "Normalized Return (%)"])
+    period = st.selectbox("Price History Window", ["1mo", "3mo", "6mo", "ytd", "1y", "2y"], key="sb_period")
+    chart_mode = st.radio("Chart View", ["Raw Price", "Normalized Return (%)"], key="sb_chart_mode")
 
 # --- Track Sidebar Setting Changes ---
 current_settings = (tuple(selected_tickers), period, chart_mode)
@@ -243,7 +359,7 @@ elif st.session_state["last_settings"] != current_settings:
     st.session_state["last_settings"] = current_settings
 
 if not selected_tickers:
-    st.info("Use the sidebar to select Nasdaq stocks or enter overseas tickers (e.g., `1023.KL`, `2330.TW`, `XOM`) to begin.")
+    st.info("Use the sidebar to apply a saved preset, select Nasdaq stocks, or enter overseas tickers (e.g., `1023.KL`, `2330.TW`, `XOM`).")
     st.stop()
 
 profiles = fetch_ticker_profiles(selected_tickers)
@@ -279,11 +395,8 @@ def fetch_filing_metadata(tickers: list[str], _profiles: dict[str, dict]) -> pd.
     set_identity(get_sec_identity())
     rows = []
     for ticker in tickers:
-        company_name = _profiles.get(ticker, {}).get("name", ticker)
         ext_meta = get_exchange_meta(ticker)
-
         if ext_meta is None:
-            # U.S.-listed company (SEC EDGAR: 10-K/10-Q or 20-F/6-K for ADRs)
             try:
                 comp = Company(ticker)
                 f_ann = comp.get_filings(form="10-K").latest()
@@ -314,7 +427,6 @@ def fetch_filing_metadata(tickers: list[str], _profiles: dict[str, dict]) -> pd.
                     "Filing Portal": "",
                 })
         else:
-            # Overseas company: adapt to local country/exchange standard
             rows.append({
                 "Company": format_display_name(ticker, _profiles),
                 "Region / Standard": ext_meta["region"],
@@ -322,13 +434,11 @@ def fetch_filing_metadata(tickers: list[str], _profiles: dict[str, dict]) -> pd.
                 "Quarterly Report": f"{ext_meta['quarterly']} (via Yahoo/Portal)",
                 "Filing Portal": ext_meta["url"],
             })
-
     return pd.DataFrame(rows)
 
 
 @st.cache_data(ttl=86400)
 def fetch_filing_bundle(ticker: str, report_period: str, _profiles: dict[str, dict]) -> dict | None:
-    """Retrieves SEC filing for U.S. tickers, or yfinance Financial Statements for overseas tickers."""
     display_name = format_display_name(ticker, _profiles)
     ext_meta = get_exchange_meta(ticker)
 
@@ -374,7 +484,6 @@ def fetch_filing_bundle(ticker: str, report_period: str, _profiles: dict[str, di
             "csv_bytes": csv_bytes,
         }
     else:
-        # Overseas company: pull Annual or Quarterly Financial Statements via yfinance
         yf_t = yf.Ticker(ticker)
         fin_df = yf_t.financials if report_period == "Annual" else yf_t.quarterly_financials
         if fin_df is None or fin_df.empty:
@@ -412,7 +521,6 @@ tab_prices, tab_sec = st.tabs(["Daily Market Close", "Global Filings & Financial
 with tab_prices:
     df_close = fetch_close_prices(selected_tickers, period)
 
-    # Display KPI cards with company name & local currency
     for i in range(0, len(selected_tickers), 4):
         batch = selected_tickers[i : i + 4]
         cols = st.columns(len(batch))
@@ -425,7 +533,6 @@ with tab_prices:
                 label = format_display_name(ticker, profiles)
                 col.metric(label=label, value=f"{curr} {latest:,.2f}", delta=f"{pct_chg:+.2f}%")
 
-    # Rename columns so chart legend & CSV show company names for numerical tickers
     labeled_df = df_close.rename(columns={t: format_display_name(t, profiles) for t in df_close.columns})
 
     if chart_mode == "Normalized Return (%)":
@@ -474,7 +581,11 @@ with tab_sec:
     display_map = {format_display_name(t, profiles): t for t in selected_tickers}
     selected_display = c1.selectbox("Company", list(display_map.keys()))
     target_ticker = display_map[selected_display]
-    target_period = c2.selectbox("Report Type", ["Annual", "Quarterly"], help="Pulls 10-K/20-F or 10-Q/6-K for U.S. stocks, and Annual/Quarterly Financial Statements for overseas stocks.")
+    target_period = c2.selectbox(
+        "Report Type",
+        ["Annual", "Quarterly"],
+        help="Pulls 10-K/20-F or 10-Q/6-K for U.S. stocks, and Annual/Quarterly Financial Statements for overseas stocks.",
+    )
 
     if st.button(f"Retrieve Latest {target_period} Report for {selected_display}", type="primary"):
         log_event("RETRIEVE_FILING", f"{target_ticker} ({target_period})")
@@ -486,7 +597,6 @@ with tab_sec:
             st.session_state.pop("retrieved_filing", None)
             st.error(f"No {target_period} report data available for {selected_display}.")
 
-    # --- Post-Retrieval Export Options ---
     bundle = st.session_state.get("retrieved_filing")
     if bundle:
         st.success(f"Loaded **{bundle['display_name']} — {bundle['report_label']}**")
