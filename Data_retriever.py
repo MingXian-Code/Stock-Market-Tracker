@@ -3,14 +3,19 @@ import logging
 import threading
 import urllib.parse
 import warnings
+from typing import Any, cast
 
 import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
 import yfinance as yf
-from edgar import Company, set_identity
+from edgar import Company as _Company, set_identity as _set_identity
 from fpdf import FPDF
+
+# --- Pylance Type Casts for Dynamic edgartools Exports ---
+Company: Any = cast(Any, _Company)
+set_identity: Any = cast(Any, _set_identity)
 
 # --- Suppress Non-Critical Warnings ---
 warnings.filterwarnings("ignore")
@@ -18,58 +23,66 @@ logging.getLogger("streamlit").setLevel(logging.ERROR)
 
 st.set_page_config(page_title="Global Stock & Filing Tracker", layout="wide")
 
-# --- Country / Exchange Filing Adaptations ---
-EXCHANGE_FILING_MAP = {
-    ".KL": {
+# --- Country / Exchange Metadata & Report Standards ---
+COUNTRY_CONFIG = {
+    "United States (Nasdaq & NYSE)": {
+        "suffix": "",
+        "region": "United States (SEC EDGAR)",
+        "annual": "Form 10-K / 20-F",
+        "quarterly": "Form 10-Q / 6-K",
+        "portal": "SEC EDGAR",
+        "url": "https://www.sec.gov/edgar/searchedgar/companysearch",
+    },
+    "Malaysia (Bursa Malaysia)": {
+        "suffix": ".KL",
         "region": "Malaysia (Bursa)",
         "annual": "Annual Report",
         "quarterly": "Quarterly Report",
         "portal": "Bursa Malaysia",
         "url": "https://www.bursamalaysia.com/market_information/announcements/company_announcement",
     },
-    ".TW": {
+    "Taiwan (TWSE)": {
+        "suffix": ".TW",
         "region": "Taiwan (TWSE)",
         "annual": "Annual Report",
         "quarterly": "Quarterly Financial Report",
         "portal": "Taiwan MOPS",
         "url": "https://emops.twse.com.tw/server-java/t58query",
     },
-    ".TWO": {
-        "region": "Taiwan (TPEx)",
-        "annual": "Annual Report",
-        "quarterly": "Quarterly Financial Report",
-        "portal": "Taiwan MOPS",
-        "url": "https://emops.twse.com.tw/server-java/t58query",
-    },
-    ".HK": {
+    "Hong Kong (HKEX)": {
+        "suffix": ".HK",
         "region": "Hong Kong (HKEX)",
         "annual": "Annual Report",
         "quarterly": "Interim / Quarterly Results",
         "portal": "HKEXnews",
         "url": "https://www.hkexnews.hk/index.htm",
     },
-    ".SI": {
+    "Singapore (SGX)": {
+        "suffix": ".SI",
         "region": "Singapore (SGX)",
         "annual": "Annual Report",
         "quarterly": "Half-Year / Quarterly Results",
         "portal": "SGXNet",
         "url": "https://www.sgx.com/securities/company-announcements",
     },
-    ".T": {
+    "Japan (TSE)": {
+        "suffix": ".T",
         "region": "Japan (TSE)",
         "annual": "Yukashoken Hokokusho (Annual)",
         "quarterly": "Shihanki Hokokusho (Quarterly)",
         "portal": "EDINET",
         "url": "https://disclosure2.edinet-fsa.go.jp/",
     },
-    ".L": {
+    "United Kingdom (LSE)": {
+        "suffix": ".L",
         "region": "UK (LSE)",
         "annual": "Annual Report",
         "quarterly": "Half-Year / Interim Report",
-        "portal": "Companies House / RNS",
+        "portal": "London Stock Exchange",
         "url": "https://www.londonstockexchange.com/news",
     },
-    ".AX": {
+    "Australia (ASX)": {
+        "suffix": ".AX",
         "region": "Australia (ASX)",
         "annual": "Annual Report",
         "quarterly": "Half-Year / Quarterly Report",
@@ -77,6 +90,91 @@ EXCHANGE_FILING_MAP = {
         "url": "https://www.asx.com.au/markets/trade-our-cash-market/announcements",
     },
 }
+
+# --- Curated Regional Directories (Numerical Code + Actual Designation) ---
+REGIONAL_CATALOG: dict[str, list[tuple[str, str]]] = {
+    "Malaysia (Bursa Malaysia)": [
+        ("1023", "CIMB Group Holdings Berhad"),
+        ("1155", "Malayan Banking Berhad (Maybank)"),
+        ("1295", "Public Bank Berhad"),
+        ("5398", "Gamuda Berhad"),
+        ("5347", "Tenaga Nasional Berhad"),
+        ("4863", "Telekom Malaysia Berhad"),
+        ("6012", "Maxis Berhad"),
+        ("5225", "IHH Healthcare Berhad"),
+        ("5183", "PETRONAS Chemicals Group Berhad"),
+        ("5681", "PETRONAS Dagangan Berhad"),
+        ("6033", "PETRONAS Gas Berhad"),
+        ("4197", "Sime Darby Berhad"),
+        ("5285", "SD Guthrie Berhad"),
+        ("1066", "RHB Bank Berhad"),
+        ("5819", "Hong Leong Bank Berhad"),
+        ("3816", "MISC Berhad"),
+        ("6888", "Axiata Group Berhad"),
+        ("3182", "Genting Berhad"),
+        ("4715", "Genting Malaysia Berhad"),
+        ("0166", "Inari Amertron Berhad"),
+    ],
+    "Taiwan (TWSE)": [
+        ("2330", "Taiwan Semiconductor Manufacturing Co. (TSMC)"),
+        ("2317", "Hon Hai Precision Industry (Foxconn)"),
+        ("2454", "MediaTek Inc."),
+        ("2308", "Delta Electronics, Inc."),
+        ("2303", "United Microelectronics Corp. (UMC)"),
+        ("2382", "Quanta Computer Inc."),
+        ("3711", "ASE Technology Holding Co."),
+        ("2412", "Chunghwa Telecom Co., Ltd."),
+        ("2881", "Fubon Financial Holding Co."),
+        ("2882", "Cathay Financial Holding Co."),
+    ],
+    "Hong Kong (HKEX)": [
+        ("0700", "Tencent Holdings Limited"),
+        ("9988", "Alibaba Group Holding Limited"),
+        ("0005", "HSBC Holdings plc"),
+        ("1299", "AIA Group Limited"),
+        ("3690", "Meituan"),
+        ("1810", "Xiaomi Corporation"),
+        ("0941", "China Mobile Limited"),
+        ("0388", "Hong Kong Exchanges and Clearing (HKEX)"),
+    ],
+    "Singapore (SGX)": [
+        ("D05", "DBS Group Holdings Ltd"),
+        ("O39", "Oversea-Chinese Banking Corp. (OCBC)"),
+        ("U11", "United Overseas Bank Limited (UOB)"),
+        ("Z74", "Singapore Telecommunications (Singtel)"),
+        ("C6L", "Singapore Airlines Limited"),
+    ],
+    "Japan (TSE)": [
+        ("7203", "Toyota Motor Corporation"),
+        ("6758", "Sony Group Corporation"),
+        ("8035", "Tokyo Electron Limited"),
+        ("9984", "SoftBank Group Corp."),
+        ("6861", "Keyence Corporation"),
+    ],
+    "United Kingdom (LSE)": [
+        ("SHEL", "Shell plc"),
+        ("AZN", "AstraZeneca PLC"),
+        ("HSBA", "HSBC Holdings plc"),
+        ("ULVR", "Unilever PLC"),
+        ("BP", "BP p.l.c."),
+    ],
+    "Australia (ASX)": [
+        ("BHP", "BHP Group Limited"),
+        ("CBA", "Commonwealth Bank of Australia"),
+        ("CSL", "CSL Limited"),
+        ("NAB", "National Australia Bank Limited"),
+        ("WES", "Wesfarmers Limited"),
+    ],
+}
+
+POPULAR_NYSE = [
+    ("XOM", "Exxon Mobil Corporation"),
+    ("JPM", "JPMorgan Chase & Co."),
+    ("TSM", "Taiwan Semiconductor Manufacturing (ADR)"),
+    ("V", "Visa Inc."),
+    ("WMT", "Walmart Inc."),
+    ("KO", "The Coca-Cola Company"),
+]
 
 
 # --- Helpers: Webhook, Presets & SEC Identity ---
@@ -162,10 +260,12 @@ def get_sec_identity() -> str:
 
 
 def get_exchange_meta(ticker: str) -> dict | None:
-    for suffix, meta in EXCHANGE_FILING_MAP.items():
-        if ticker.upper().endswith(suffix):
-            return meta
-    if "." in ticker:
+    upper_t = ticker.upper()
+    for cfg in COUNTRY_CONFIG.values():
+        suffix = cfg["suffix"]
+        if suffix and upper_t.endswith(suffix):
+            return cfg
+    if "." in upper_t:
         return {
             "region": "International",
             "annual": "Annual Financial Statements",
@@ -173,7 +273,7 @@ def get_exchange_meta(ticker: str) -> dict | None:
             "portal": "Yahoo Finance Financials",
             "url": f"https://finance.yahoo.com/quote/{ticker}/financials/",
         }
-    return None
+    return None  # U.S. ticker (SEC EDGAR)
 
 
 # --- Mandatory Name Gate (Runs Every New Session) ---
@@ -198,30 +298,55 @@ if "user_name" not in st.session_state or not st.session_state["user_name"]:
     st.stop()
 
 
-# --- Cached Nasdaq Directory Loader ---
+# --- Cached Country Directory Table Builder ---
 @st.cache_data(ttl=86400)
-def fetch_nasdaq_tickers() -> dict[str, str]:
-    url = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
-    try:
-        resp = requests.get(url, timeout=15)
-        resp.raise_for_status()
-        df = pd.read_csv(io.StringIO(resp.text), sep="|")
-        df = df[df["Test Issue"] == "N"].dropna(subset=["Symbol", "Security Name"])
-        df["Symbol"] = df["Symbol"].astype(str).str.strip()
-        df["Security Name"] = df["Security Name"].astype(str).str.strip()
-        df = df[df["Symbol"].str.match(r"^[A-Z]+$")]
-        return {
-            f"{row.Symbol} — {row['Security Name']}": row.Symbol
-            for _, row in df.sort_values("Symbol").iterrows()
+def fetch_country_table(country_name: str) -> pd.DataFrame:
+    cfg = COUNTRY_CONFIG[country_name]
+    report_fmt = f"{cfg['annual']} / {cfg['quarterly']}"
+
+    if country_name == "United States (Nasdaq & NYSE)":
+        rows = [
+            {"Code": sym, "Company Name": name, "Yahoo Ticker": sym, "Report Format": report_fmt}
+            for sym, name in POPULAR_NYSE
+        ]
+        url = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+        try:
+            resp = requests.get(url, timeout=15)
+            resp.raise_for_status()
+            df = pd.read_csv(io.StringIO(resp.text), sep="|")
+            df = df[df["Test Issue"] == "N"].dropna(subset=["Symbol", "Security Name"])
+            df["Symbol"] = df["Symbol"].astype(str).str.strip()
+            df["Security Name"] = df["Security Name"].astype(str).str.strip()
+            df = df[df["Symbol"].str.match(r"^[A-Z]+$")]
+            for _, r in df.sort_values("Symbol").iterrows():
+                rows.append({
+                    "Code": r["Symbol"],
+                    "Company Name": r["Security Name"],
+                    "Yahoo Ticker": r["Symbol"],
+                    "Report Format": report_fmt,
+                })
+        except Exception:
+            for sym, name in [
+                ("AAPL", "Apple Inc."),
+                ("AMD", "Advanced Micro Devices, Inc."),
+                ("INTC", "Intel Corporation"),
+                ("MSFT", "Microsoft Corporation"),
+                ("NVDA", "NVIDIA Corporation"),
+            ]:
+                rows.append({"Code": sym, "Company Name": name, "Yahoo Ticker": sym, "Report Format": report_fmt})
+        return pd.DataFrame(rows).drop_duplicates(subset=["Yahoo Ticker"])
+
+    suffix = cfg["suffix"]
+    items = REGIONAL_CATALOG.get(country_name, [])
+    return pd.DataFrame([
+        {
+            "Code": code,
+            "Company Name": name,
+            "Yahoo Ticker": f"{code}{suffix}",
+            "Report Format": report_fmt,
         }
-    except Exception:
-        return {
-            "AAPL — Apple Inc.": "AAPL",
-            "AMD — Advanced Micro Devices, Inc.": "AMD",
-            "INTC — Intel Corporation": "INTC",
-            "MSFT — Microsoft Corporation": "MSFT",
-            "NVDA — NVIDIA Corporation": "NVDA",
-        }
+        for code, name in items
+    ])
 
 
 # --- Cached Ticker Profile Resolver (Names, Country, Currency) ---
@@ -242,21 +367,19 @@ def fetch_ticker_profiles(tickers: list[str]) -> dict[str, dict]:
 
 def format_display_name(ticker: str, profiles: dict[str, dict]) -> str:
     name = profiles.get(ticker, {}).get("name", ticker)
-    return f"{ticker} — {name}" if name and name != ticker else ticker
+    return f"{ticker} - {name}" if name and name != ticker else ticker
 
 
-# --- Initialize Session State for Sidebar Controls ---
+# --- Initialize Session State ---
 st.title("Global Stock & Filing Tracker")
-nasdaq_map = fetch_nasdaq_tickers()
 
 if "user_presets" not in st.session_state:
     st.session_state["user_presets"] = fetch_user_presets(st.session_state["user_name"])
 
 for key, default_val in [
-    ("sb_nasdaq", []),
-    ("sb_custom", ""),
+    ("watchlist", []),
     ("sb_period", "1mo"),
-    ("sb_chart_mode", "Raw Price"),
+    ("sb_chart_mode", "Normalized Return (%)"),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default_val
@@ -267,7 +390,7 @@ with st.sidebar:
     st.markdown(f"**Signed in as:** {current_user}")
     if st.button("Switch User"):
         log_event("SWITCH_USER", "Signed out of session")
-        for k in ["user_name", "user_presets", "retrieved_filing", "last_settings"]:
+        for k in ["user_name", "user_presets", "retrieved_filing", "last_settings", "watchlist"]:
             st.session_state.pop(k, None)
         st.rerun()
 
@@ -279,38 +402,36 @@ with st.sidebar:
 
     if presets:
         chosen_preset = st.selectbox("Your Saved Presets", list(presets.keys()))
-        col_apply, col_del = st.columns(2)
+        if chosen_preset:
+            col_apply, col_del = st.columns(2)
 
-        if col_apply.button("Apply", width="stretch", type="primary"):
-            cfg = presets[chosen_preset]
-            valid_nasdaq = [lbl for lbl in cfg.get("nasdaq", []) if lbl in nasdaq_map]
-            st.session_state["sb_nasdaq"] = valid_nasdaq
-            st.session_state["sb_custom"] = cfg.get("custom", "")
-            st.session_state["sb_period"] = cfg.get("period", "1mo")
-            st.session_state["sb_chart_mode"] = cfg.get("chart_mode", "Raw Price")
-            log_event("APPLY_PRESET", chosen_preset)
-            st.rerun()
-
-        if col_del.button("Delete", width="stretch"):
-            if delete_user_preset(current_user, chosen_preset):
-                st.session_state["user_presets"].pop(chosen_preset, None)
-                log_event("DELETE_PRESET", chosen_preset)
-                st.toast(f"Deleted preset '{chosen_preset}'")
+            if col_apply.button("Apply", width="stretch", type="primary"):
+                cfg = presets[chosen_preset]
+                st.session_state["watchlist"] = list(cfg.get("watchlist", []))
+                st.session_state["sb_period"] = cfg.get("period", "1mo")
+                st.session_state["sb_chart_mode"] = cfg.get("chart_mode", "Normalized Return (%)")
+                log_event("APPLY_PRESET", chosen_preset)
                 st.rerun()
-            else:
-                st.error("Failed to delete preset.")
+
+            if col_del.button("Delete", width="stretch"):
+                if delete_user_preset(current_user, chosen_preset):
+                    st.session_state["user_presets"].pop(chosen_preset, None)
+                    log_event("DELETE_PRESET", chosen_preset)
+                    st.toast(f"Deleted preset '{chosen_preset}'")
+                    st.rerun()
+                else:
+                    st.error("Failed to delete preset.")
     else:
-        st.caption("No saved presets yet. Configure your stocks below and save them.")
+        st.caption("No saved presets yet. Add stocks from Tab 1 and save them here.")
 
     with st.expander("Save Current Settings"):
-        new_preset_name = st.text_input("Preset Name", placeholder="e.g. Tech + Bursa").strip()
+        new_preset_name = st.text_input("Preset Name", placeholder="e.g. US + Bursa Compare").strip()
         if st.button("Save Preset", width="stretch"):
             if not new_preset_name:
                 st.warning("Enter a preset name first.")
             else:
                 current_cfg = {
-                    "nasdaq": st.session_state["sb_nasdaq"],
-                    "custom": st.session_state["sb_custom"],
+                    "watchlist": st.session_state["watchlist"],
                     "period": st.session_state["sb_period"],
                     "chart_mode": st.session_state["sb_chart_mode"],
                 }
@@ -323,31 +444,27 @@ with st.sidebar:
                     st.error("Could not save preset. Check LOG_WEBHOOK_URL in Secrets.")
 
     st.divider()
-    st.header("Settings")
-    selected_labels = st.multiselect(
-        "Search & Select Nasdaq Stocks",
-        options=list(nasdaq_map.keys()),
-        key="sb_nasdaq",
-        placeholder="Type ticker or company name (e.g. NVDA, Apple)...",
+    st.header("Active Watchlist")
+    updated_watchlist = st.multiselect(
+        "Cross-Country Comparison List",
+        options=st.session_state["watchlist"],
+        default=st.session_state["watchlist"],
+        help="Add stocks from any country in Tab 1. Uncheck items here to remove them.",
     )
-    selected_tickers = [nasdaq_map[label] for label in selected_labels]
+    if updated_watchlist != st.session_state["watchlist"]:
+        st.session_state["watchlist"] = updated_watchlist
+        st.rerun()
 
-    custom_input = st.text_input(
-        "Add Non-Nasdaq / Overseas Tickers (comma-separated)",
-        key="sb_custom",
-        placeholder="e.g. XOM, 1023.KL, 2330.TW, 0700.HK",
-        help="Use Yahoo Finance suffixes: .KL (Malaysia), .TW (Taiwan), .HK (Hong Kong), .SI (Singapore), .T (Japan), .L (UK).",
-    )
-    if custom_input:
-        for raw_t in custom_input.split(","):
-            t = raw_t.strip().upper()
-            if t and t not in selected_tickers:
-                selected_tickers.append(t)
+    if st.session_state["watchlist"] and st.button("Clear Watchlist", width="stretch"):
+        st.session_state["watchlist"] = []
+        st.rerun()
 
     period = st.selectbox("Price History Window", ["1mo", "3mo", "6mo", "ytd", "1y", "2y"], key="sb_period")
     chart_mode = st.radio("Chart View", ["Raw Price", "Normalized Return (%)"], key="sb_chart_mode")
 
-# --- Track Sidebar Setting Changes ---
+selected_tickers = st.session_state["watchlist"]
+
+# --- Track Setting Changes ---
 current_settings = (tuple(selected_tickers), period, chart_mode)
 if "last_settings" not in st.session_state:
     st.session_state["last_settings"] = current_settings
@@ -358,14 +475,8 @@ elif st.session_state["last_settings"] != current_settings:
     )
     st.session_state["last_settings"] = current_settings
 
-if not selected_tickers:
-    st.info("Use the sidebar to apply a saved preset, select Nasdaq stocks, or enter overseas tickers (e.g., `1023.KL`, `2330.TW`, `XOM`).")
-    st.stop()
 
-profiles = fetch_ticker_profiles(selected_tickers)
-
-
-# --- Helper: Convert Text / Tables to PDF ---
+# --- Helper: Convert Text / Tables to PDF (Sanitizes Title & Body for latin-1) ---
 def text_to_pdf_bytes(title: str, text: str, monospace: bool = False) -> bytes:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
@@ -384,6 +495,8 @@ def text_to_pdf_bytes(title: str, text: str, monospace: bool = False) -> bytes:
 @st.cache_data(ttl=3600)
 def fetch_close_prices(tickers: list[str], window: str) -> pd.DataFrame:
     raw = yf.download(tickers, period=window, auto_adjust=True, progress=False)
+    if raw is None or raw.empty:
+        return pd.DataFrame()
     close = raw["Close"]
     if isinstance(close, pd.Series):
         close = close.to_frame(name=tickers[0])
@@ -491,7 +604,10 @@ def fetch_filing_bundle(ticker: str, report_period: str, _profiles: dict[str, di
             return None
 
         fin_df = fin_df.copy()
-        fin_df.columns = [str(c.date()) if hasattr(c, "date") else str(c) for c in fin_df.columns]
+        fin_df.columns = [
+            c.strftime("%Y-%m-%d") if isinstance(c, pd.Timestamp) else str(c)
+            for c in fin_df.columns
+        ]
         report_name = ext_meta["annual"] if report_period == "Annual" else ext_meta["quarterly"]
         currency = _profiles.get(ticker, {}).get("currency", "")
         table_text = (
@@ -517,143 +633,216 @@ def fetch_filing_bundle(ticker: str, report_period: str, _profiles: dict[str, di
 
 
 # --- Main Tabs ---
-tab_prices, tab_sec = st.tabs(["Daily Market Close", "Global Filings & Financial Reports"])
+tab_browse, tab_prices, tab_sec = st.tabs([
+    "1. Select Stocks by Country",
+    "2. Cross-Country Price Chart",
+    "3. Country-Adapted Reports",
+])
 
-with tab_prices:
-    df_close = fetch_close_prices(selected_tickers, period)
+with tab_browse:
+    st.subheader("Pick a Country, Then Select Stocks from the Table")
+    c_country, c_search = st.columns([2, 2])
+    chosen_country = c_country.selectbox("Country / Exchange", list(COUNTRY_CONFIG.keys()))
+    search_term = c_search.text_input("Filter Table by Code or Company Name", placeholder="e.g. 1023, CIMB, NVDA...").strip().lower()
 
-    for i in range(0, len(selected_tickers), 4):
-        batch = selected_tickers[i : i + 4]
-        cols = st.columns(len(batch))
-        for col, ticker in zip(cols, batch):
-            if ticker in df_close.columns and len(df_close[ticker].dropna()) >= 2:
-                series = df_close[ticker].dropna()
-                latest, prev = series.iloc[-1], series.iloc[-2]
-                pct_chg = ((latest - prev) / prev) * 100
-                curr = profiles.get(ticker, {}).get("currency", "USD")
-                label = format_display_name(ticker, profiles)
-                col.metric(label=label, value=f"{curr} {latest:,.2f}", delta=f"{pct_chg:+.2f}%")
-
-    labeled_df = df_close.rename(columns={t: format_display_name(t, profiles) for t in df_close.columns})
-
-    if chart_mode == "Normalized Return (%)":
-        plot_df = ((labeled_df / labeled_df.bfill().iloc[0]) - 1) * 100
-        y_label = "Return (%)"
-    else:
-        plot_df = labeled_df
-        y_label = "Close Price (Local Currency)"
-
-    fig = px.line(
-        plot_df,
-        title=f"Daily Market Close — {chart_mode}",
-        labels={"value": y_label, "Date": "Date", "variable": "Company"},
-    )
-    fig.update_layout(hovermode="x unified")
-    st.plotly_chart(fig, width="stretch")
-
-    with st.expander("View & Download Raw Closing Prices"):
-        st.dataframe(labeled_df.sort_index(ascending=False), width="stretch")
-        st.download_button(
-            label="Download Prices as CSV",
-            data=labeled_df.to_csv().encode("utf-8"),
-            file_name=f"daily_close_{period}.csv",
-            mime="text/csv",
-            on_click=log_event,
-            args=("DOWNLOAD_CSV", f"Tickers={','.join(selected_tickers)} | Window={period}"),
+    country_df = fetch_country_table(chosen_country)
+    if search_term:
+        mask = (
+            country_df["Code"].str.lower().str.contains(search_term, na=False)
+            | country_df["Company Name"].str.lower().str.contains(search_term, na=False)
         )
+        filtered_df = country_df[mask].reset_index(drop=True)
+    else:
+        filtered_df = country_df.reset_index(drop=True)
 
-with tab_sec:
-    st.subheader("Global Filings & Regulatory Overview")
-    with st.spinner("Checking SEC EDGAR and regional exchange standards..."):
-        meta_df = fetch_filing_metadata(selected_tickers, profiles)
-
-    st.dataframe(
-        meta_df,
+    selection_event = st.dataframe(
+        filtered_df,
         width="stretch",
         hide_index=True,
-        column_config={
-            "Filing Portal": st.column_config.LinkColumn("Official Portal", display_text="Open Portal"),
-        },
+        on_select="rerun",
+        selection_mode="multi-row",
+        key=f"table_{chosen_country}",
     )
 
-    st.divider()
-    st.subheader("Retrieve & Export Report")
-    c1, c2 = st.columns(2)
-    display_map = {format_display_name(t, profiles): t for t in selected_tickers}
-    selected_display = c1.selectbox("Company", list(display_map.keys()))
-    target_ticker = display_map[selected_display]
-    target_period = c2.selectbox(
-        "Report Type",
-        ["Annual", "Quarterly"],
-        help="Pulls 10-K/20-F or 10-Q/6-K for U.S. stocks, and Annual/Quarterly Financial Statements for overseas stocks.",
-    )
-
-    if st.button(f"Retrieve Latest {target_period} Report for {selected_display}", type="primary"):
-        log_event("RETRIEVE_FILING", f"{target_ticker} ({target_period})")
-        with st.spinner(f"Retrieving {target_period} report for {selected_display}..."):
-            bundle = fetch_filing_bundle(target_ticker, target_period, profiles)
-        if bundle:
-            st.session_state["retrieved_filing"] = bundle
+    selected_rows = selection_event.selection.rows if selection_event and selection_event.selection else []
+    if st.button(f"Add {len(selected_rows)} Selected Stock(s) to Active Watchlist", type="primary", disabled=len(selected_rows) == 0):
+        added = []
+        for idx in selected_rows:
+            ticker_val = str(filtered_df.iloc[idx]["Yahoo Ticker"])
+            if ticker_val not in st.session_state["watchlist"]:
+                st.session_state["watchlist"].append(ticker_val)
+                added.append(ticker_val)
+        if added:
+            log_event("ADD_STOCKS", f"{chosen_country}: {','.join(added)}")
+            st.success(f"Added {', '.join(added)} to your Active Watchlist! Switch to another country to compare more, or open Tab 2.")
+            st.rerun()
         else:
-            st.session_state.pop("retrieved_filing", None)
-            st.error(f"No {target_period} report data available for {selected_display}.")
+            st.info("Selected stock(s) are already in your Active Watchlist.")
 
-    bundle = st.session_state.get("retrieved_filing")
-    if bundle:
-        st.success(f"Loaded **{bundle['display_name']} — {bundle['report_label']}**")
+    # Quick-add any unlisted code for the currently selected country
+    st.divider()
+    suffix = COUNTRY_CONFIG[chosen_country]["suffix"]
+    c_add1, c_add2 = st.columns([3, 1])
+    manual_code = c_add1.text_input(
+        f"Add another {chosen_country} code not listed above",
+        placeholder=f"e.g. {'5398' if suffix == '.KL' else 'AAPL'} (suffix '{suffix}' is added automatically)" if suffix else "e.g. PLTR, ARM",
+    ).strip().upper()
+    if c_add2.button("Add Code", width="stretch"):
+        if manual_code:
+            full_ticker = manual_code if (not suffix or manual_code.endswith(suffix)) else f"{manual_code}{suffix}"
+            if full_ticker not in st.session_state["watchlist"]:
+                st.session_state["watchlist"].append(full_ticker)
+                log_event("ADD_CUSTOM_STOCK", full_ticker)
+                st.success(f"Added {full_ticker} to Active Watchlist.")
+                st.rerun()
 
-        st.markdown("#### Export Options")
-        col_pdf, col_csv, col_txt = st.columns(3)
+with tab_prices:
+    if not selected_tickers:
+        st.info("Your Active Watchlist is empty. Select stocks from any country in **Tab 1** (or apply a Saved Preset in the sidebar) to plot them here.")
+    else:
+        profiles = fetch_ticker_profiles(selected_tickers)
+        df_close = fetch_close_prices(selected_tickers, period)
 
-        with col_pdf:
-            st.download_button(
-                label="Download as PDF",
-                data=bundle["pdf_bytes"],
-                file_name=f"{bundle['base_name']}.pdf",
-                mime="application/pdf",
-                width="stretch",
-                on_click=log_event,
-                args=("DOWNLOAD_PDF", f"{bundle['base_name']}.pdf"),
-            )
+        if df_close.empty:
+            st.warning("No price data returned for the selected tickers.")
+        else:
+            for i in range(0, len(selected_tickers), 4):
+                batch = selected_tickers[i : i + 4]
+                cols = st.columns(len(batch))
+                for col, ticker in zip(cols, batch):
+                    if ticker in df_close.columns and len(df_close[ticker].dropna()) >= 2:
+                        series = df_close[ticker].dropna()
+                        latest, prev = series.iloc[-1], series.iloc[-2]
+                        pct_chg = ((latest - prev) / prev) * 100
+                        curr = profiles.get(ticker, {}).get("currency", "USD")
+                        label = format_display_name(ticker, profiles)
+                        col.metric(label=label, value=f"{curr} {latest:,.2f}", delta=f"{pct_chg:+.2f}%")
 
-        with col_csv:
-            st.download_button(
-                label="Download as CSV",
-                data=bundle["csv_bytes"],
-                file_name=f"{bundle['base_name']}.csv",
-                mime="text/csv",
-                width="stretch",
-                on_click=log_event,
-                args=("DOWNLOAD_FILING_CSV", f"{bundle['base_name']}.csv"),
-            )
+            labeled_df = df_close.rename(columns={t: format_display_name(t, profiles) for t in df_close.columns})
 
-        with col_txt:
-            st.download_button(
-                label="Download Raw Text (.txt)",
-                data=bundle["text"].encode("utf-8"),
-                file_name=f"{bundle['base_name']}.txt",
-                mime="text/plain",
-                width="stretch",
-                on_click=log_event,
-                args=("DOWNLOAD_TXT", f"{bundle['base_name']}.txt"),
-            )
-
-        with st.expander("Send Report Link via Email"):
-            recipient_email = st.text_input("Recipient Email", placeholder="name@example.com").strip()
-            if recipient_email and "@" in recipient_email:
-                subject = urllib.parse.quote(f"{bundle['display_name']} — {bundle['report_label']}")
-                body = urllib.parse.quote(
-                    f"Here is the latest {bundle['report_label']} for {bundle['display_name']}:\n\n"
-                    f"Official Portal / Filing Link: {bundle['url']}"
-                )
-                mailto_url = f"mailto:{recipient_email}?subject={subject}&body={body}"
-                st.link_button(
-                    "Open in Email App",
-                    mailto_url,
-                    on_click=log_event,
-                    args=("EMAIL_FILING", f"{bundle['base_name']} -> {recipient_email}"),
-                )
+            if chart_mode == "Normalized Return (%)":
+                plot_df = ((labeled_df / labeled_df.bfill().iloc[0]) - 1) * 100
+                y_label = "Return (%)"
             else:
-                st.caption("Enter a valid email address above to generate a pre-filled email.")
+                plot_df = labeled_df
+                y_label = "Close Price (Local Currency)"
 
-        st.text_area("Report Preview (First 15,000 characters)", bundle["text"][:15000], height=400)
+            fig = px.line(
+                plot_df,
+                title=f"Cross-Country Daily Market Close - {chart_mode}",
+                labels={"value": y_label, "Date": "Date", "variable": "Company"},
+            )
+            fig.update_layout(hovermode="x unified")
+            st.plotly_chart(fig, width="stretch")
+
+            with st.expander("View & Download Raw Closing Prices"):
+                st.dataframe(labeled_df.sort_index(ascending=False), width="stretch")
+                st.download_button(
+                    label="Download Prices as CSV",
+                    data=labeled_df.to_csv().encode("utf-8"),
+                    file_name=f"daily_close_{period}.csv",
+                    mime="text/csv",
+                    on_click=log_event,
+                    args=("DOWNLOAD_CSV", f"Tickers={','.join(selected_tickers)} | Window={period}"),
+                )
+
+with tab_sec:
+    if not selected_tickers:
+        st.info("Add stocks in **Tab 1** to view their country-specific filings and financial reports.")
+    else:
+        profiles = fetch_ticker_profiles(selected_tickers)
+        st.subheader("Global Filings & Regulatory Overview")
+        with st.spinner("Checking SEC EDGAR and regional exchange standards..."):
+            meta_df = fetch_filing_metadata(selected_tickers, profiles)
+
+        st.dataframe(
+            meta_df,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "Filing Portal": st.column_config.LinkColumn("Official Portal", display_text="Open Portal"),
+            },
+        )
+
+        st.divider()
+        st.subheader("Retrieve & Export Report")
+        c1, c2 = st.columns(2)
+        display_map = {format_display_name(t, profiles): t for t in selected_tickers}
+        selected_display = c1.selectbox("Company", list(display_map.keys()))
+        if selected_display:
+            target_ticker = display_map[selected_display]
+            target_period = c2.selectbox(
+                "Report Type",
+                ["Annual", "Quarterly"],
+                help="Pulls 10-K/20-F or 10-Q/6-K for U.S. stocks, and Annual/Quarterly Financial Statements for overseas stocks.",
+            )
+
+            if st.button(f"Retrieve Latest {target_period} Report for {selected_display}", type="primary"):
+                log_event("RETRIEVE_FILING", f"{target_ticker} ({target_period})")
+                with st.spinner(f"Retrieving {target_period} report for {selected_display}..."):
+                    bundle = fetch_filing_bundle(target_ticker, target_period, profiles)
+                if bundle:
+                    st.session_state["retrieved_filing"] = bundle
+                else:
+                    st.session_state.pop("retrieved_filing", None)
+                    st.error(f"No {target_period} report data available for {selected_display}.")
+
+        bundle = st.session_state.get("retrieved_filing")
+        if bundle:
+            st.success(f"Loaded **{bundle['display_name']} - {bundle['report_label']}**")
+
+            st.markdown("#### Export Options")
+            col_pdf, col_csv, col_txt = st.columns(3)
+
+            with col_pdf:
+                st.download_button(
+                    label="Download as PDF",
+                    data=bundle["pdf_bytes"],
+                    file_name=f"{bundle['base_name']}.pdf",
+                    mime="application/pdf",
+                    width="stretch",
+                    on_click=log_event,
+                    args=("DOWNLOAD_PDF", f"{bundle['base_name']}.pdf"),
+                )
+
+            with col_csv:
+                st.download_button(
+                    label="Download as CSV",
+                    data=bundle["csv_bytes"],
+                    file_name=f"{bundle['base_name']}.csv",
+                    mime="text/csv",
+                    width="stretch",
+                    on_click=log_event,
+                    args=("DOWNLOAD_FILING_CSV", f"{bundle['base_name']}.csv"),
+                )
+
+            with col_txt:
+                st.download_button(
+                    label="Download Raw Text (.txt)",
+                    data=bundle["text"].encode("utf-8"),
+                    file_name=f"{bundle['base_name']}.txt",
+                    mime="text/plain",
+                    width="stretch",
+                    on_click=log_event,
+                    args=("DOWNLOAD_TXT", f"{bundle['base_name']}.txt"),
+                )
+
+            with st.expander("Send Report Link via Email"):
+                recipient_email = st.text_input("Recipient Email", placeholder="name@example.com").strip()
+                if recipient_email and "@" in recipient_email:
+                    subject = urllib.parse.quote(f"{bundle['display_name']} - {bundle['report_label']}")
+                    body = urllib.parse.quote(
+                        f"Here is the latest {bundle['report_label']} for {bundle['display_name']}:\n\n"
+                        f"Official Portal / Filing Link: {bundle['url']}"
+                    )
+                    mailto_url = f"mailto:{recipient_email}?subject={subject}&body={body}"
+                    st.link_button(
+                        "Open in Email App",
+                        mailto_url,
+                        on_click=log_event,
+                        args=("EMAIL_FILING", f"{bundle['base_name']} -> {recipient_email}"),
+                    )
+                else:
+                    st.caption("Enter a valid email address above to generate a pre-filled email.")
+
+            st.text_area("Report Preview (First 15,000 characters)", bundle["text"][:15000], height=400)
