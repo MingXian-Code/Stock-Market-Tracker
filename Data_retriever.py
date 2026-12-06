@@ -572,7 +572,7 @@ with st.sidebar:
             st.session_state.pop(k, None)
         st.rerun()
 
-    if st.button("Save", type="primary"):
+    if st.button("Save Current View", type="primary"):
         current_cfg = {
             "watchlist": st.session_state["watchlist"],
             "period": st.session_state["sb_period"],
