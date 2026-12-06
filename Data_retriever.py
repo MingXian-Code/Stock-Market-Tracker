@@ -16,7 +16,67 @@ from fpdf import FPDF
 warnings.filterwarnings("ignore")
 logging.getLogger("streamlit").setLevel(logging.ERROR)
 
-st.set_page_config(page_title="Stock & SEC Filing Tracker", layout="wide")
+st.set_page_config(page_title="Global Stock & Filing Tracker", layout="wide")
+
+# --- Country / Exchange Filing Adaptations ---
+EXCHANGE_FILING_MAP = {
+    ".KL": {
+        "region": "Malaysia (Bursa)",
+        "annual": "Annual Report",
+        "quarterly": "Quarterly Report",
+        "portal": "Bursa Malaysia",
+        "url": "https://www.bursamalaysia.com/market_information/announcements/company_announcement",
+    },
+    ".TW": {
+        "region": "Taiwan (TWSE)",
+        "annual": "Annual Report",
+        "quarterly": "Quarterly Financial Report",
+        "portal": "Taiwan MOPS",
+        "url": "https://emops.twse.com.tw/server-java/t58query",
+    },
+    ".TWO": {
+        "region": "Taiwan (TPEx)",
+        "annual": "Annual Report",
+        "quarterly": "Quarterly Financial Report",
+        "portal": "Taiwan MOPS",
+        "url": "https://emops.twse.com.tw/server-java/t58query",
+    },
+    ".HK": {
+        "region": "Hong Kong (HKEX)",
+        "annual": "Annual Report",
+        "quarterly": "Interim / Quarterly Results",
+        "portal": "HKEXnews",
+        "url": "https://www.hkexnews.hk/index.htm",
+    },
+    ".SI": {
+        "region": "Singapore (SGX)",
+        "annual": "Annual Report",
+        "quarterly": "Half-Year / Quarterly Results",
+        "portal": "SGXNet",
+        "url": "https://www.sgx.com/securities/company-announcements",
+    },
+    ".T": {
+        "region": "Japan (TSE)",
+        "annual": "Yukashoken Hokokusho (Annual)",
+        "quarterly": "Shihanki Hokokusho (Quarterly)",
+        "portal": "EDINET",
+        "url": "https://disclosure2.edinet-fsa.go.jp/",
+    },
+    ".L": {
+        "region": "UK (LSE)",
+        "annual": "Annual Report",
+        "quarterly": "Half-Year / Interim Report",
+        "portal": "Companies House / RNS",
+        "url": "https://www.londonstockexchange.com/news",
+    },
+    ".AX": {
+        "region": "Australia (ASX)",
+        "annual": "Annual Report",
+        "quarterly": "Half-Year / Quarterly Report",
+        "portal": "ASX Announcements",
+        "url": "https://www.asx.com.au/markets/trade-our-cash-market/announcements",
+    },
+}
 
 
 # --- Helper: Non-Blocking Activity Logger ---
@@ -42,7 +102,6 @@ def log_event(action: str, details: str = "", name_override: str = "") -> None:
 
 
 def get_sec_identity() -> str:
-    """Uses SEC_EMAIL from Streamlit Secrets if set, otherwise falls back to a default app identity."""
     try:
         secret_email = st.secrets.get("SEC_EMAIL", "").strip()
         if secret_email:
@@ -52,9 +111,24 @@ def get_sec_identity() -> str:
     return "StockTrackerApp contact@stocktracker.app"
 
 
+def get_exchange_meta(ticker: str) -> dict | None:
+    for suffix, meta in EXCHANGE_FILING_MAP.items():
+        if ticker.upper().endswith(suffix):
+            return meta
+    if "." in ticker:
+        return {
+            "region": "International",
+            "annual": "Annual Financial Statements",
+            "quarterly": "Quarterly Financial Statements",
+            "portal": "Yahoo Finance Financials",
+            "url": f"https://finance.yahoo.com/quote/{ticker}/financials/",
+        }
+    return None  # U.S. ticker (SEC EDGAR)
+
+
 # --- Mandatory Name Gate (Runs Every New Session) ---
 if "user_name" not in st.session_state or not st.session_state["user_name"]:
-    st.title("Stock Market & SEC Filing Tracker")
+    st.title("Global Stock & Filing Tracker")
     st.subheader("Welcome — Please enter your name to continue")
 
     with st.form("user_name_form"):
@@ -76,7 +150,6 @@ if "user_name" not in st.session_state or not st.session_state["user_name"]:
 # --- Cached Nasdaq Directory Loader ---
 @st.cache_data(ttl=86400)
 def fetch_nasdaq_tickers() -> dict[str, str]:
-    """Returns a dict mapping 'SYMBOL — Company Name' to 'SYMBOL' for all active Nasdaq listings."""
     url = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
     try:
         resp = requests.get(url, timeout=15)
@@ -100,8 +173,29 @@ def fetch_nasdaq_tickers() -> dict[str, str]:
         }
 
 
+# --- Cached Ticker Profile Resolver (Names, Country, Currency) ---
+@st.cache_data(ttl=86400)
+def fetch_ticker_profiles(tickers: list[str]) -> dict[str, dict]:
+    profiles = {}
+    for t in tickers:
+        try:
+            info = yf.Ticker(t).info
+            name = info.get("shortName") or info.get("longName") or t
+            country = info.get("country") or "Unknown"
+            currency = info.get("currency") or "USD"
+        except Exception:
+            name, country, currency = t, "Unknown", "USD"
+        profiles[t] = {"name": name, "country": country, "currency": currency}
+    return profiles
+
+
+def format_display_name(ticker: str, profiles: dict[str, dict]) -> str:
+    name = profiles.get(ticker, {}).get("name", ticker)
+    return f"{ticker} — {name}" if name and name != ticker else ticker
+
+
 # --- Main App ---
-st.title("Stock Market & SEC Filing Tracker")
+st.title("Global Stock & Filing Tracker")
 nasdaq_map = fetch_nasdaq_tickers()
 
 # --- Sidebar Controls ---
@@ -123,12 +217,19 @@ with st.sidebar:
     )
     selected_tickers = [nasdaq_map[label] for label in selected_labels]
 
-    custom_ticker = st.text_input("Add non-Nasdaq ticker (optional)", placeholder="e.g. XOM, 1023.KL").strip().upper()
-    if custom_ticker and custom_ticker not in selected_tickers:
-        selected_tickers.append(custom_ticker)
+    custom_input = st.text_input(
+        "Add Non-Nasdaq / Overseas Tickers (comma-separated)",
+        placeholder="e.g. XOM, 1023.KL, 2330.TW, 0700.HK",
+        help="Use Yahoo Finance suffixes for overseas exchanges: .KL (Malaysia), .TW (Taiwan), .HK (Hong Kong), .SI (Singapore), .T (Japan), .L (UK).",
+    )
+    if custom_input:
+        for raw_t in custom_input.split(","):
+            t = raw_t.strip().upper()
+            if t and t not in selected_tickers:
+                selected_tickers.append(t)
 
     period = st.selectbox("Price History Window", ["1mo", "3mo", "6mo", "ytd", "1y", "2y"], index=0)
-    chart_mode = st.radio("Chart View", ["Raw Price (USD)", "Normalized Return (%)"])
+    chart_mode = st.radio("Chart View", ["Raw Price", "Normalized Return (%)"])
 
 # --- Track Sidebar Setting Changes ---
 current_settings = (tuple(selected_tickers), period, chart_mode)
@@ -142,21 +243,23 @@ elif st.session_state["last_settings"] != current_settings:
     st.session_state["last_settings"] = current_settings
 
 if not selected_tickers:
-    st.info("Use the sidebar to search and select one or more Nasdaq stocks to begin.")
+    st.info("Use the sidebar to select Nasdaq stocks or enter overseas tickers (e.g., `1023.KL`, `2330.TW`, `XOM`) to begin.")
     st.stop()
 
+profiles = fetch_ticker_profiles(selected_tickers)
 
-# --- Helper: Convert Filing Text to PDF ---
-def text_to_pdf_bytes(title: str, text: str) -> bytes:
+
+# --- Helper: Convert Text / Tables to PDF ---
+def text_to_pdf_bytes(title: str, text: str, monospace: bool = False) -> bytes:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
-    pdf.set_font("Helvetica", "B", 14)
+    pdf.set_font("Helvetica", "B", 13)
     pdf.cell(0, 10, title, new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)
-    pdf.set_font("Helvetica", size=9)
+    pdf.set_font("Courier" if monospace else "Helvetica", size=8 if monospace else 9)
     safe_text = text.encode("latin-1", "replace").decode("latin-1")
-    pdf.multi_cell(0, 5, safe_text)
+    pdf.multi_cell(0, 4.5, safe_text)
     return bytes(pdf.output())
 
 
@@ -172,64 +275,144 @@ def fetch_close_prices(tickers: list[str], window: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=86400)
-def fetch_filing_metadata(tickers: list[str]) -> pd.DataFrame:
+def fetch_filing_metadata(tickers: list[str], _profiles: dict[str, dict]) -> pd.DataFrame:
     set_identity(get_sec_identity())
     rows = []
     for ticker in tickers:
-        try:
-            comp = Company(ticker)
-            f10k = comp.get_filings(form="10-K").latest()
-            f10q = comp.get_filings(form="10-Q").latest()
+        company_name = _profiles.get(ticker, {}).get("name", ticker)
+        ext_meta = get_exchange_meta(ticker)
+
+        if ext_meta is None:
+            # U.S.-listed company (SEC EDGAR: 10-K/10-Q or 20-F/6-K for ADRs)
+            try:
+                comp = Company(ticker)
+                f_ann = comp.get_filings(form="10-K").latest()
+                ann_label = "10-K"
+                if not f_ann:
+                    f_ann = comp.get_filings(form="20-F").latest()
+                    ann_label = "20-F (ADR)"
+
+                f_qtr = comp.get_filings(form="10-Q").latest()
+                qtr_label = "10-Q"
+                if not f_qtr:
+                    f_qtr = comp.get_filings(form="6-K").latest()
+                    qtr_label = "6-K (ADR)"
+
+                rows.append({
+                    "Company": format_display_name(ticker, _profiles),
+                    "Region / Standard": "United States (SEC EDGAR)",
+                    "Annual Report": f"{ann_label} ({f_ann.filing_date})" if f_ann else "N/A",
+                    "Quarterly Report": f"{qtr_label} ({f_qtr.filing_date})" if f_qtr else "N/A",
+                    "Filing Portal": f_ann.filing_url if f_ann else (f_qtr.filing_url if f_qtr else ""),
+                })
+            except Exception as e:
+                rows.append({
+                    "Company": format_display_name(ticker, _profiles),
+                    "Region / Standard": "United States (SEC EDGAR)",
+                    "Annual Report": f"Error: {e}",
+                    "Quarterly Report": "N/A",
+                    "Filing Portal": "",
+                })
+        else:
+            # Overseas company: adapt to local country/exchange standard
             rows.append({
-                "Ticker": ticker,
-                "Latest 10-K Filed": str(f10k.filing_date) if f10k else "N/A",
-                "10-K Period": str(f10k.period_of_report) if f10k else "N/A",
-                "10-K URL": f10k.filing_url if f10k else "",
-                "Latest 10-Q Filed": str(f10q.filing_date) if f10q else "N/A",
-                "10-Q Period": str(f10q.period_of_report) if f10q else "N/A",
-                "10-Q URL": f10q.filing_url if f10q else "",
+                "Company": format_display_name(ticker, _profiles),
+                "Region / Standard": ext_meta["region"],
+                "Annual Report": f"{ext_meta['annual']} (via Yahoo/Portal)",
+                "Quarterly Report": f"{ext_meta['quarterly']} (via Yahoo/Portal)",
+                "Filing Portal": ext_meta["url"],
             })
-        except Exception as e:
-            rows.append({"Ticker": ticker, "Latest 10-K Filed": f"Error: {e}"})
+
     return pd.DataFrame(rows)
 
 
 @st.cache_data(ttl=86400)
-def fetch_filing_bundle(ticker: str, form_type: str) -> dict | None:
-    set_identity(get_sec_identity())
-    filing = Company(ticker).get_filings(form=form_type).latest()
-    if not filing:
-        return None
-    raw_text = filing.text()
-    title = f"{ticker} - Form {form_type} (Filed {filing.filing_date})"
-    base_name = f"{ticker}_{form_type}_{filing.filing_date}"
-    pdf_bytes = text_to_pdf_bytes(title, raw_text)
-    meta_csv = pd.DataFrame([{
-        "Ticker": ticker,
-        "Form": form_type,
-        "Filing Date": str(filing.filing_date),
-        "Period of Report": str(filing.period_of_report),
-        "SEC URL": filing.filing_url,
-    }]).to_csv(index=False).encode("utf-8")
+def fetch_filing_bundle(ticker: str, report_period: str, _profiles: dict[str, dict]) -> dict | None:
+    """Retrieves SEC filing for U.S. tickers, or yfinance Financial Statements for overseas tickers."""
+    display_name = format_display_name(ticker, _profiles)
+    ext_meta = get_exchange_meta(ticker)
 
-    return {
-        "ticker": ticker,
-        "form": form_type,
-        "filing_date": str(filing.filing_date),
-        "url": filing.filing_url,
-        "base_name": base_name,
-        "text": raw_text,
-        "pdf_bytes": pdf_bytes,
-        "meta_csv": meta_csv,
-    }
+    if ext_meta is None:
+        set_identity(get_sec_identity())
+        comp = Company(ticker)
+        if report_period == "Annual":
+            filing = comp.get_filings(form="10-K").latest()
+            form_label = "10-K"
+            if not filing:
+                filing = comp.get_filings(form="20-F").latest()
+                form_label = "20-F"
+        else:
+            filing = comp.get_filings(form="10-Q").latest()
+            form_label = "10-Q"
+            if not filing:
+                filing = comp.get_filings(form="6-K").latest()
+                form_label = "6-K"
+
+        if not filing:
+            return None
+
+        raw_text = filing.text()
+        title = f"{display_name} - Form {form_label} (Filed {filing.filing_date})"
+        base_name = f"{ticker}_{form_label}_{filing.filing_date}"
+        pdf_bytes = text_to_pdf_bytes(title, raw_text, monospace=False)
+        csv_bytes = pd.DataFrame([{
+            "Ticker": ticker,
+            "Company": _profiles.get(ticker, {}).get("name", ticker),
+            "Form": form_label,
+            "Filing Date": str(filing.filing_date),
+            "Period of Report": str(filing.period_of_report),
+            "SEC URL": filing.filing_url,
+        }]).to_csv(index=False).encode("utf-8")
+
+        return {
+            "display_name": display_name,
+            "report_label": f"Form {form_label} (Filed {filing.filing_date})",
+            "url": filing.filing_url,
+            "base_name": base_name,
+            "text": raw_text,
+            "pdf_bytes": pdf_bytes,
+            "csv_bytes": csv_bytes,
+        }
+    else:
+        # Overseas company: pull Annual or Quarterly Financial Statements via yfinance
+        yf_t = yf.Ticker(ticker)
+        fin_df = yf_t.financials if report_period == "Annual" else yf_t.quarterly_financials
+        if fin_df is None or fin_df.empty:
+            return None
+
+        fin_df = fin_df.copy()
+        fin_df.columns = [str(c.date()) if hasattr(c, "date") else str(c) for c in fin_df.columns]
+        report_name = ext_meta["annual"] if report_period == "Annual" else ext_meta["quarterly"]
+        currency = _profiles.get(ticker, {}).get("currency", "")
+        table_text = (
+            f"Company: {display_name}\n"
+            f"Region: {ext_meta['region']} | Currency: {currency}\n"
+            f"Official Portal: {ext_meta['url']}\n\n"
+            f"{fin_df.to_string()}"
+        )
+        title = f"{display_name} - {report_name}"
+        base_name = f"{ticker.replace('.', '_')}_{report_period}_Financials"
+        pdf_bytes = text_to_pdf_bytes(title, table_text, monospace=True)
+        csv_bytes = fin_df.to_csv().encode("utf-8")
+
+        return {
+            "display_name": display_name,
+            "report_label": f"{report_name} ({ext_meta['region']})",
+            "url": ext_meta["url"],
+            "base_name": base_name,
+            "text": table_text,
+            "pdf_bytes": pdf_bytes,
+            "csv_bytes": csv_bytes,
+        }
 
 
 # --- Main Tabs ---
-tab_prices, tab_sec = st.tabs(["Daily Market Close", "SEC 10-K & 10-Q Scout"])
+tab_prices, tab_sec = st.tabs(["Daily Market Close", "Global Filings & Financial Reports"])
 
 with tab_prices:
     df_close = fetch_close_prices(selected_tickers, period)
 
+    # Display KPI cards with company name & local currency
     for i in range(0, len(selected_tickers), 4):
         batch = selected_tickers[i : i + 4]
         cols = st.columns(len(batch))
@@ -238,28 +421,33 @@ with tab_prices:
                 series = df_close[ticker].dropna()
                 latest, prev = series.iloc[-1], series.iloc[-2]
                 pct_chg = ((latest - prev) / prev) * 100
-                col.metric(label=ticker, value=f"${latest:,.2f}", delta=f"{pct_chg:+.2f}%")
+                curr = profiles.get(ticker, {}).get("currency", "USD")
+                label = format_display_name(ticker, profiles)
+                col.metric(label=label, value=f"{curr} {latest:,.2f}", delta=f"{pct_chg:+.2f}%")
+
+    # Rename columns so chart legend & CSV show company names for numerical tickers
+    labeled_df = df_close.rename(columns={t: format_display_name(t, profiles) for t in df_close.columns})
 
     if chart_mode == "Normalized Return (%)":
-        plot_df = ((df_close / df_close.bfill().iloc[0]) - 1) * 100
+        plot_df = ((labeled_df / labeled_df.bfill().iloc[0]) - 1) * 100
         y_label = "Return (%)"
     else:
-        plot_df = df_close
-        y_label = "Close Price (USD)"
+        plot_df = labeled_df
+        y_label = "Close Price (Local Currency)"
 
     fig = px.line(
         plot_df,
         title=f"Daily Market Close — {chart_mode}",
-        labels={"value": y_label, "Date": "Date", "variable": "Ticker"},
+        labels={"value": y_label, "Date": "Date", "variable": "Company"},
     )
     fig.update_layout(hovermode="x unified")
     st.plotly_chart(fig, width="stretch")
 
     with st.expander("View & Download Raw Closing Prices"):
-        st.dataframe(df_close.sort_index(ascending=False), width="stretch")
+        st.dataframe(labeled_df.sort_index(ascending=False), width="stretch")
         st.download_button(
             label="Download Prices as CSV",
-            data=df_close.to_csv().encode("utf-8"),
+            data=labeled_df.to_csv().encode("utf-8"),
             file_name=f"daily_close_{period}.csv",
             mime="text/csv",
             on_click=log_event,
@@ -267,40 +455,41 @@ with tab_prices:
         )
 
 with tab_sec:
-    st.subheader("Latest SEC Filings Overview")
-    with st.spinner("Fetching latest 10-K and 10-Q filings from SEC EDGAR..."):
-        meta_df = fetch_filing_metadata(selected_tickers)
+    st.subheader("Global Filings & Regulatory Overview")
+    with st.spinner("Checking SEC EDGAR and regional exchange standards..."):
+        meta_df = fetch_filing_metadata(selected_tickers, profiles)
 
     st.dataframe(
         meta_df,
         width="stretch",
         hide_index=True,
         column_config={
-            "10-K URL": st.column_config.LinkColumn("10-K Link", display_text="Open SEC"),
-            "10-Q URL": st.column_config.LinkColumn("10-Q Link", display_text="Open SEC"),
+            "Filing Portal": st.column_config.LinkColumn("Official Portal", display_text="Open Portal"),
         },
     )
 
     st.divider()
-    st.subheader("Retrieve & Export Filing")
+    st.subheader("Retrieve & Export Report")
     c1, c2 = st.columns(2)
-    target_ticker = c1.selectbox("Company", selected_tickers)
-    target_form = c2.selectbox("Form Type", ["10-K", "10-Q"])
+    display_map = {format_display_name(t, profiles): t for t in selected_tickers}
+    selected_display = c1.selectbox("Company", list(display_map.keys()))
+    target_ticker = display_map[selected_display]
+    target_period = c2.selectbox("Report Type", ["Annual", "Quarterly"], help="Pulls 10-K/20-F or 10-Q/6-K for U.S. stocks, and Annual/Quarterly Financial Statements for overseas stocks.")
 
-    if st.button(f"Retrieve Latest {target_ticker} {target_form}", type="primary"):
-        log_event("RETRIEVE_FILING", f"{target_ticker} {target_form}")
-        with st.spinner(f"Retrieving {target_ticker} {target_form} from SEC EDGAR..."):
-            bundle = fetch_filing_bundle(target_ticker, target_form)
+    if st.button(f"Retrieve Latest {target_period} Report for {selected_display}", type="primary"):
+        log_event("RETRIEVE_FILING", f"{target_ticker} ({target_period})")
+        with st.spinner(f"Retrieving {target_period} report for {selected_display}..."):
+            bundle = fetch_filing_bundle(target_ticker, target_period, profiles)
         if bundle:
             st.session_state["retrieved_filing"] = bundle
         else:
             st.session_state.pop("retrieved_filing", None)
-            st.error(f"No {target_form} filing found for {target_ticker}.")
+            st.error(f"No {target_period} report data available for {selected_display}.")
 
-    # --- Post-Retrieval Options (Download PDF / CSV / TXT or Email) ---
+    # --- Post-Retrieval Export Options ---
     bundle = st.session_state.get("retrieved_filing")
     if bundle:
-        st.success(f"Loaded **{bundle['ticker']} Form {bundle['form']}** (Filed {bundle['filing_date']})")
+        st.success(f"Loaded **{bundle['display_name']} — {bundle['report_label']}**")
 
         st.markdown("#### Export Options")
         col_pdf, col_csv, col_txt = st.columns(3)
@@ -311,20 +500,20 @@ with tab_sec:
                 data=bundle["pdf_bytes"],
                 file_name=f"{bundle['base_name']}.pdf",
                 mime="application/pdf",
-                use_container_width=True,
+                width="stretch",
                 on_click=log_event,
                 args=("DOWNLOAD_PDF", f"{bundle['base_name']}.pdf"),
             )
 
         with col_csv:
             st.download_button(
-                label="Download Summary CSV",
-                data=bundle["meta_csv"],
-                file_name=f"{bundle['base_name']}_summary.csv",
+                label="Download as CSV",
+                data=bundle["csv_bytes"],
+                file_name=f"{bundle['base_name']}.csv",
                 mime="text/csv",
-                use_container_width=True,
+                width="stretch",
                 on_click=log_event,
-                args=("DOWNLOAD_FILING_CSV", f"{bundle['base_name']}_summary.csv"),
+                args=("DOWNLOAD_FILING_CSV", f"{bundle['base_name']}.csv"),
             )
 
         with col_txt:
@@ -333,19 +522,18 @@ with tab_sec:
                 data=bundle["text"].encode("utf-8"),
                 file_name=f"{bundle['base_name']}.txt",
                 mime="text/plain",
-                use_container_width=True,
+                width="stretch",
                 on_click=log_event,
                 args=("DOWNLOAD_TXT", f"{bundle['base_name']}.txt"),
             )
 
-        with st.expander("Send Filing Link via Email"):
+        with st.expander("Send Report Link via Email"):
             recipient_email = st.text_input("Recipient Email", placeholder="name@example.com").strip()
             if recipient_email and "@" in recipient_email:
-                subject = urllib.parse.quote(f"{bundle['ticker']} Form {bundle['form']} (Filed {bundle['filing_date']})")
+                subject = urllib.parse.quote(f"{bundle['display_name']} — {bundle['report_label']}")
                 body = urllib.parse.quote(
-                    f"Here is the latest {bundle['form']} filing for {bundle['ticker']}:\n\n"
-                    f"Filing Date: {bundle['filing_date']}\n"
-                    f"Official SEC Link: {bundle['url']}"
+                    f"Here is the latest {bundle['report_label']} for {bundle['display_name']}:\n\n"
+                    f"Official Portal / Filing Link: {bundle['url']}"
                 )
                 mailto_url = f"mailto:{recipient_email}?subject={subject}&body={body}"
                 st.link_button(
@@ -357,4 +545,4 @@ with tab_sec:
             else:
                 st.caption("Enter a valid email address above to generate a pre-filled email.")
 
-        st.text_area("Filing Preview (First 15,000 characters)", bundle["text"][:15000], height=400)
+        st.text_area("Report Preview (First 15,000 characters)", bundle["text"][:15000], height=400)
