@@ -176,6 +176,21 @@ POPULAR_NYSE = [
     ("KO", "The Coca-Cola Company"),
 ]
 
+# --- Cross-Country Financial Metric Mapping (Handles GAAP / IFRS / Banks) ---
+METRIC_ROW_MAP: dict[str, list[str]] = {
+    "Total Revenue": ["Total Revenue", "Operating Revenue", "Total Operating Income As Reported"],
+    "Operating Expense": [
+        "Operating Expense",
+        "Total Expenses",
+        "Non Interest Expense",
+        "Selling General And Administration",
+    ],
+    "Operating Income": ["Operating Income", "EBIT", "Pretax Income"],
+    "Net Income": ["Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"],
+}
+
+SUPPORTED_CURRENCIES = ["USD", "MYR", "TWD", "HKD", "SGD", "JPY", "GBP", "AUD"]
+
 
 # --- Helpers: Webhook, Presets & SEC Identity ---
 def get_webhook_url() -> str:
@@ -359,15 +374,105 @@ def fetch_ticker_profiles(tickers: list[str]) -> dict[str, dict]:
             name = info.get("shortName") or info.get("longName") or t
             country = info.get("country") or "Unknown"
             currency = info.get("currency") or "USD"
+            fin_currency = info.get("financialCurrency") or currency
         except Exception:
-            name, country, currency = t, "Unknown", "USD"
-        profiles[t] = {"name": name, "country": country, "currency": currency}
+            name, country, currency, fin_currency = t, "Unknown", "USD", "USD"
+        profiles[t] = {
+            "name": name,
+            "country": country,
+            "currency": currency,
+            "fin_currency": fin_currency,
+        }
     return profiles
 
 
 def format_display_name(ticker: str, profiles: dict[str, dict]) -> str:
     name = profiles.get(ticker, {}).get("name", ticker)
     return f"{ticker} - {name}" if name and name != ticker else ticker
+
+
+# --- Cached FX Rate & Cross-Country Financial Performance Fetcher ---
+@st.cache_data(ttl=3600)
+def fetch_fx_rate(from_curr: str, to_curr: str) -> float:
+    f_c = from_curr.upper().strip()
+    t_c = to_curr.upper().strip()
+    if f_c == t_c:
+        return 1.0
+    # Handle British pence (GBp -> GBP)
+    scale = 0.01 if from_curr == "GBp" else 1.0
+    f_c = "GBP" if from_curr == "GBp" else f_c
+    if f_c == t_c:
+        return scale
+    try:
+        hist = yf.Ticker(f"{f_c}{t_c}=X").history(period="5d")
+        if hist is not None and not hist.empty and not hist["Close"].dropna().empty:
+            return float(hist["Close"].dropna().iloc[-1]) * scale
+    except Exception:
+        pass
+    return scale
+
+
+def _extract_aligned_series(df: pd.DataFrame, candidates: list[str], freq: str) -> pd.Series | None:
+    row_name = next((r for r in candidates if r in df.index), None)
+    if not row_name:
+        return None
+    s = df.loc[row_name].dropna()
+    if s.empty:
+        return None
+    idx_dt = pd.to_datetime(s.index)
+    s.index = [
+        dt.strftime("%Y") if freq == "Annual" else f"{dt.year}-Q{(dt.month - 1) // 3 + 1}"
+        for dt in idx_dt
+    ]
+    return s.groupby(level=0).last()
+
+
+@st.cache_data(ttl=86400)
+def fetch_financial_comparison(
+    tickers: list[str],
+    metric: str,
+    freq: str,
+    base_currency: str,
+    _profiles: dict[str, dict],
+) -> tuple[pd.DataFrame, list[str]]:
+    series_dict: dict[str, pd.Series] = {}
+    missing_notes: list[str] = []
+
+    for ticker in tickers:
+        display_name = format_display_name(ticker, _profiles)
+        try:
+            yt = yf.Ticker(ticker)
+            df = yt.income_stmt if freq == "Annual" else yt.quarterly_income_stmt
+            if df is None or df.empty:
+                missing_notes.append(f"{display_name}: No {freq.lower()} income statement data.")
+                continue
+
+            if metric in ("Net Profit Margin (%)", "Operating Expense Ratio (%)"):
+                rev = _extract_aligned_series(df, METRIC_ROW_MAP["Total Revenue"], freq)
+                num_key = "Net Income" if metric == "Net Profit Margin (%)" else "Operating Expense"
+                num = _extract_aligned_series(df, METRIC_ROW_MAP[num_key], freq)
+                if rev is None or num is None:
+                    missing_notes.append(f"{display_name}: Missing revenue or {num_key.lower()} line item.")
+                    continue
+                aligned = (num / rev).replace([float("inf"), float("-inf")], pd.NA).dropna() * 100
+                series_dict[display_name] = aligned
+            else:
+                raw_s = _extract_aligned_series(df, METRIC_ROW_MAP[metric], freq)
+                if raw_s is None:
+                    missing_notes.append(f"{display_name}: '{metric}' not reported in standard format.")
+                    continue
+                fin_curr = _profiles.get(ticker, {}).get("fin_currency", "USD")
+                fx_rate = fetch_fx_rate(fin_curr, base_currency)
+                # Convert to Millions in the selected base currency
+                series_dict[display_name] = (raw_s * fx_rate) / 1_000_000.0
+        except Exception as e:
+            missing_notes.append(f"{display_name}: Error ({e})")
+
+    if not series_dict:
+        return pd.DataFrame(), missing_notes
+
+    result_df = pd.DataFrame(series_dict).sort_index()
+    return result_df, missing_notes
 
 
 # --- Initialize Session State ---
@@ -609,7 +714,7 @@ def fetch_filing_bundle(ticker: str, report_period: str, _profiles: dict[str, di
             for c in fin_df.columns
         ]
         report_name = ext_meta["annual"] if report_period == "Annual" else ext_meta["quarterly"]
-        currency = _profiles.get(ticker, {}).get("currency", "")
+        currency = _profiles.get(ticker, {}).get("fin_currency", "")
         table_text = (
             f"Company: {display_name}\n"
             f"Region: {ext_meta['region']} | Currency: {currency}\n"
@@ -633,10 +738,11 @@ def fetch_filing_bundle(ticker: str, report_period: str, _profiles: dict[str, di
 
 
 # --- Main Tabs ---
-tab_browse, tab_prices, tab_sec = st.tabs([
+tab_browse, tab_prices, tab_sec, tab_perf = st.tabs([
     "1. Select Stocks by Country",
     "2. Cross-Country Price Chart",
     "3. Country-Adapted Reports",
+    "4. Financial Performance Compare",
 ])
 
 with tab_browse:
@@ -674,12 +780,11 @@ with tab_browse:
                 added.append(ticker_val)
         if added:
             log_event("ADD_STOCKS", f"{chosen_country}: {','.join(added)}")
-            st.success(f"Added {', '.join(added)} to your Active Watchlist! Switch to another country to compare more, or open Tab 2.")
+            st.success(f"Added {', '.join(added)} to your Active Watchlist!")
             st.rerun()
         else:
             st.info("Selected stock(s) are already in your Active Watchlist.")
 
-    # Quick-add any unlisted code for the currently selected country
     st.divider()
     suffix = COUNTRY_CONFIG[chosen_country]["suffix"]
     c_add1, c_add2 = st.columns([3, 1])
@@ -846,3 +951,82 @@ with tab_sec:
                     st.caption("Enter a valid email address above to generate a pre-filled email.")
 
             st.text_area("Report Preview (First 15,000 characters)", bundle["text"][:15000], height=400)
+
+with tab_perf:
+    if not selected_tickers:
+        st.info("Add stocks from any country in **Tab 1** to compare their historical financial performance here.")
+    else:
+        profiles = fetch_ticker_profiles(selected_tickers)
+        st.subheader("Cross-Country Annual & Quarterly Financial Comparison")
+
+        p1, p2, p3, p4 = st.columns([2, 1.5, 1.5, 1.5])
+        selected_metric = p1.selectbox(
+            "Financial Metric",
+            [
+                "Total Revenue",
+                "Net Income",
+                "Operating Expense",
+                "Operating Income",
+                "Net Profit Margin (%)",
+                "Operating Expense Ratio (%)",
+            ],
+        )
+        selected_freq = p2.selectbox("Period", ["Annual", "Quarterly"])
+        is_ratio = "(%)" in selected_metric
+        base_curr = p3.selectbox(
+            "Convert Currency To",
+            SUPPORTED_CURRENCIES,
+            index=0,
+            disabled=is_ratio,
+            help="Automatically converts overseas financials using live Yahoo Finance FX rates.",
+        )
+        perf_chart_type = p4.selectbox("Chart Style", ["Grouped Bar", "Line Trend"])
+
+        with st.spinner(f"Fetching {selected_freq.lower()} {selected_metric} across selected companies..."):
+            perf_df, notes = fetch_financial_comparison(
+                selected_tickers,
+                selected_metric,
+                selected_freq,
+                base_curr,
+                profiles,
+            )
+
+        if notes:
+            with st.expander("Data Notes / Missing Line Items"):
+                for note in notes:
+                    st.caption(f"- {note}")
+
+        if perf_df.empty:
+            st.warning("No comparable financial data found for the selected companies and metric.")
+        else:
+            unit_label = "%" if is_ratio else f"Millions ({base_curr})"
+            chart_title = f"{selected_freq} {selected_metric} ({unit_label})"
+
+            if perf_chart_type == "Grouped Bar":
+                fig_perf = px.bar(
+                    perf_df,
+                    barmode="group",
+                    title=chart_title,
+                    labels={"value": unit_label, "index": "Period", "variable": "Company"},
+                )
+            else:
+                fig_perf = px.line(
+                    perf_df,
+                    markers=True,
+                    title=chart_title,
+                    labels={"value": unit_label, "index": "Period", "variable": "Company"},
+                )
+
+            fig_perf.update_layout(hovermode="x unified")
+            st.plotly_chart(fig_perf, width="stretch")
+
+            with st.expander("View & Download Financial Comparison Table"):
+                st.dataframe(perf_df.round(2), width="stretch")
+                st.download_button(
+                    label="Download Comparison as CSV",
+                    data=perf_df.round(2).to_csv().encode("utf-8"),
+                    file_name=f"financial_compare_{selected_freq}_{selected_metric.replace(' ', '_')}.csv",
+                    mime="text/csv",
+                    on_click=log_event,
+                    args=("DOWNLOAD_PERF_CSV", f"{selected_freq} {selected_metric} ({base_curr})"),
+                )
