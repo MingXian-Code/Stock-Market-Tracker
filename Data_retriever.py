@@ -565,15 +565,14 @@ for key, default_val in [
 with st.sidebar:
     current_user = st.session_state.get("user_name", "Guest")
     st.markdown(f"**Signed in as:** {current_user}")
+
     if st.button("Switch User"):
         log_event("SWITCH_USER", "Signed out of session")
         for k in ["user_name", "retrieved_filing", "last_settings", "watchlist", "sb_period", "sb_chart_mode"]:
             st.session_state.pop(k, None)
         st.rerun()
 
-    st.divider()
-    st.header("Personal Settings")
-    if st.button("Save", width="stretch", type="primary"):
+    if st.button("Save", type="primary"):
         current_cfg = {
             "watchlist": st.session_state["watchlist"],
             "period": st.session_state["sb_period"],
@@ -581,7 +580,7 @@ with st.sidebar:
         }
         if save_user_settings(current_user, current_cfg):
             log_event("SAVE_SETTINGS", f"Tickers={','.join(current_cfg['watchlist'])}")
-            st.success("Settings saved!")
+            st.toast("Settings saved!")
         else:
             st.error("Could not save settings. Check LOG_WEBHOOK_URL in Secrets.")
 
