@@ -1,3 +1,4 @@
+import io
 import logging
 import threading
 import warnings
@@ -59,8 +60,41 @@ if "user_name" not in st.session_state or not st.session_state["user_name"]:
 
     st.stop()
 
+
+# --- Cached Nasdaq Directory Loader ---
+@st.cache_data(ttl=86400)
+def fetch_nasdaq_tickers() -> dict[str, str]:
+    """Returns a dict mapping 'SYMBOL — Company Name' to 'SYMBOL' for all active Nasdaq listings."""
+    url = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+    try:
+        resp = requests.get(url, timeout=15)
+        resp.raise_for_status()
+        df = pd.read_csv(io.StringIO(resp.text), sep="|")
+        # Drop footer row and test issues
+        df = df[df["Test Issue"] == "N"].dropna(subset=["Symbol", "Security Name"])
+        df["Symbol"] = df["Symbol"].astype(str).str.strip()
+        df["Security Name"] = df["Security Name"].astype(str).str.strip()
+        # Exclude symbols with special characters that yfinance cannot query directly
+        df = df[df["Symbol"].str.match(r"^[A-Z]+$")]
+        return {
+            f"{row.Symbol} — {row['Security Name']}": row.Symbol
+            for _, row in df.sort_values("Symbol").iterrows()
+        }
+    except Exception:
+        # Fallback list if Nasdaq directory is temporarily unreachable
+        fallback = {
+            "AAPL — Apple Inc.": "AAPL",
+            "AMD — Advanced Micro Devices, Inc.": "AMD",
+            "INTC — Intel Corporation": "INTC",
+            "MSFT — Microsoft Corporation": "MSFT",
+            "NVDA — NVIDIA Corporation": "NVDA",
+        }
+        return fallback
+
+
 # --- Main App ---
 st.title("Stock Market & SEC Filing Tracker")
+nasdaq_map = fetch_nasdaq_tickers()
 
 # --- Sidebar Controls ---
 with st.sidebar:
@@ -72,13 +106,15 @@ with st.sidebar:
 
     st.divider()
     st.header("Settings")
-    default_tickers = ["AMD", "NVDA", "INTC", "XOM"]
-    selected_tickers = st.multiselect(
-        "Tracked Companies",
-        options=default_tickers,
-        default=default_tickers,
+    selected_labels = st.multiselect(
+        "Search & Select Nasdaq Stocks",
+        options=list(nasdaq_map.keys()),
+        default=[],
+        placeholder="Type ticker or company name (e.g. NVDA, Apple)...",
     )
-    custom_ticker = st.text_input("Add extra ticker (optional)", placeholder="e.g. AAPL").strip().upper()
+    selected_tickers = [nasdaq_map[label] for label in selected_labels]
+
+    custom_ticker = st.text_input("Add non-Nasdaq ticker (optional)", placeholder="e.g. XOM, 1023.KL").strip().upper()
     if custom_ticker and custom_ticker not in selected_tickers:
         selected_tickers.append(custom_ticker)
 
@@ -105,7 +141,7 @@ elif st.session_state["last_settings"] != current_settings:
     st.session_state["last_settings"] = current_settings
 
 if not selected_tickers:
-    st.warning("Select at least one ticker in the sidebar to begin.")
+    st.info("Use the sidebar to search and select one or more Nasdaq stocks to begin.")
     st.stop()
 
 
@@ -176,13 +212,16 @@ tab_prices, tab_sec = st.tabs(["Daily Market Close", "SEC 10-K & 10-Q Scout"])
 with tab_prices:
     df_close = fetch_close_prices(selected_tickers, period)
 
-    cols = st.columns(len(selected_tickers))
-    for col, ticker in zip(cols, selected_tickers):
-        if ticker in df_close.columns and len(df_close[ticker].dropna()) >= 2:
-            series = df_close[ticker].dropna()
-            latest, prev = series.iloc[-1], series.iloc[-2]
-            pct_chg = ((latest - prev) / prev) * 100
-            col.metric(label=ticker, value=f"${latest:,.2f}", delta=f"{pct_chg:+.2f}%")
+    # Display KPI cards in rows of up to 4 columns
+    for i in range(0, len(selected_tickers), 4):
+        batch = selected_tickers[i : i + 4]
+        cols = st.columns(len(batch))
+        for col, ticker in zip(cols, batch):
+            if ticker in df_close.columns and len(df_close[ticker].dropna()) >= 2:
+                series = df_close[ticker].dropna()
+                latest, prev = series.iloc[-1], series.iloc[-2]
+                pct_chg = ((latest - prev) / prev) * 100
+                col.metric(label=ticker, value=f"${latest:,.2f}", delta=f"{pct_chg:+.2f}%")
 
     if chart_mode == "Normalized Return (%)":
         plot_df = ((df_close / df_close.bfill().iloc[0]) - 1) * 100
